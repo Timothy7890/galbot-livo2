@@ -8,8 +8,9 @@ JPEG 大了也不拖慢点云和主相机（FAST-LIVO2 的输入）。时间戳�
 话题：
   /livox/lidar               PointCloud2，字段原样（x y z reflectivity tag time offset_nsec）
   /livox/imu                 Imu，加速度 m/s²
-  /galbot/camera/image       主相机 bgr8（FAST-LIVO2 用）
-  /galbot/<name>/image/compressed   环视 4 路（~publish_all_cameras）与头部 2 路（~publish_head_cameras）JPEG 原样，
+  /galbot/camera/image       主相机 bgr8（FAST-LIVO2 用）。SDK 给原始鱼眼图时这里是重映射后的 640x480 针孔图，
+                             与 camera_g1.yaml 一致（见 camera_model.py）；SDK 给已去畸变的图时原样解码
+  /galbot/<name>/image/compressed   环视 4 路（~publish_all_cameras）与头部 2 路（~publish_head_cameras）JPEG 原样（鱼眼就是鱼眼），
                                     录包后给 3DGS 用；name 为 left_front ... right_rear、head_left、head_right
   /galbot/joint_states       JointState，leg 与 head 关节角（2 Hz）。相机在躯干上、雷达在底盘上，
                              关节一动相机-雷达外参就变：录制中关节变化超过 JOINT_TOL 会记警告
@@ -26,7 +27,8 @@ import numpy as np
 import rospy
 from sensor_msgs.msg import CompressedImage, Image, Imu, JointState, PointCloud2, PointField
 
-from galbot_io import CAMERAS, HEAD_CAMERAS, IMU, LIDAR, POSE_JOINT_GROUPS, close_robot, open_robot
+from camera_model import Rectifier, is_fisheye
+from galbot_io import CAMERAS, HEAD_CAMERAS, IMU, LIDAR, POSE_JOINT_GROUPS, close_robot, open_robot, wait_for
 
 IMU_GAP_NS = 7_500_000      # 200 Hz 间隔 5 ms，超过 7.5 ms 记为丢了一帧
 FRAME_GAP_NS = 150_000_000  # 10 Hz 间隔 100 ms
@@ -68,6 +70,19 @@ class Bridge:
                 rospy.logerr("生成标定失败：%s", e)
                 with open(os.path.join(out, ".calib_fail"), "w") as f:
                     f.write(str(e))
+        # 主相机给的是原始鱼眼图时，重映射成 camera_g1.yaml 里那个虚拟针孔相机的图再给 FAST-LIVO2
+        self.rectify = None
+        if self.main_cam in self.groups["surround"]:
+            try:
+                intr = wait_for(lambda: self.robot.get_camera_intrinsic(CAMERAS[self.main_cam]))
+                if is_fisheye(intr):
+                    self.rectify = Rectifier(intr)
+                c = (self.rectify.cam if self.rectify else None)
+                rospy.loginfo("主相机 %s 图像 %dx%d：%s", self.main_cam, intr["width"], intr["height"],
+                              "原始鱼眼，重映射成 %dx%d 针孔图（fx %.2f）给 FAST-LIVO2" % (c["width"], c["height"], c["fx"])
+                              if c else "已去畸变，原样给 FAST-LIVO2")
+            except Exception as e:      # noqa: BLE001
+                rospy.logerr("读取主相机内参失败（%s），按已去畸变处理", e)
         self.pub_lidar = rospy.Publisher("/livox/lidar", PointCloud2, queue_size=10)
         self.pub_imu = rospy.Publisher("/livox/imu", Imu, queue_size=400)
         self.pub_img = rospy.Publisher("/galbot/camera/image", Image, queue_size=5)
@@ -122,7 +137,10 @@ class Bridge:
         return msg
 
     def image_msg(self, d):
-        img = cv2.imdecode(np.frombuffer(d["data"], np.uint8), cv2.IMREAD_COLOR)
+        if self.rectify:
+            img = self.rectify(d["data"])
+        else:
+            img = cv2.imdecode(np.frombuffer(d["data"], np.uint8), cv2.IMREAD_COLOR)
         msg = Image()
         msg.header.stamp = stamp(d["header"]["timestamp_ns"])
         msg.header.frame_id = d["header"]["frame_id"]
