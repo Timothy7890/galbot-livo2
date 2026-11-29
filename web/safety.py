@@ -30,6 +30,16 @@ SELF_MASK_FILE = Path(__file__).resolve().parent.parent / "catkin_ws/src/galbot_
 Z_MIN, Z_MAX = 0.05, 1.60   # 只看这个高度区间的点（地面以上、机器人高度以下）
 RANGE = 3.0                 # 只保留 3 m 内的点
 SIDE_MARGIN = 0.05          # 运动通道比车身两侧各宽这么多
+NARROW_ENABLED = False      # 窄门内放宽避障的总开关。2026-11-15 关闭（见 explore_grid.SLIM_ENABLED）：关着时指令带不带 narrow 都按平时的避障
+SIDE_MARGIN_NARROW = 0.0    # 过窄门时（指令带 narrow，只有自主行驶对正对中后直穿窄门那一段会带）通道两侧只留这么多：
+                            # 0.75 m 的门，车身两侧各 7.5 cm，按 0.05 留就只剩 2.5 cm 的偏差余地，稍偏一点就被停住
+NARROW_SIDE_STOP = 0.04     # 过窄门时横向（对中用的小幅横移）离障碍这么近才停；平时横移同前进一样在 LIDAR_STOP 0.25 m 处就停，
+                            # 而窄门里两侧本来就只有几厘米，那样一点都修正不了。此时横移不看超声波（这么近的读数不可靠）
+NARROW_SIDE_V = 0.10        # 过窄门时横移速度上限 (m/s)
+NARROW_US_STOP = 0.15       # 过窄门时前进方向超声波的停车距离 (m)：门框就在探头斜前方十来厘米，按 0.30 会停在门口（实测读到 0.27、0.29）
+NARROW_HITS = 2             # 过窄门时前进方向要有这么多个雷达点落在车身通道里才算障碍：门框边缘常有个别"拖尾"的飞点飘在门洞里
+NARROW_W_MAX = 0.15         # 过窄门时允许的转向角速度上限 (rad/s)：只用来把车头修正一两度
+NARROW_ROT_GAP = 0.07       # 过窄门时车身四周这么近以内有雷达点就不转（车身外 5 cm 以内的点被当作自身、看不到，所以取 7 cm）
 
 LIDAR_STOP = 0.25                       # m，障碍到车身边缘小于此值停车
 US_STOP = 0.30                          # m，超声波读数小于此值停车
@@ -152,14 +162,14 @@ class Safety:
         self.us_t = time.time()
 
     # ------------------------------------------------------------ 限速
-    def lidar_gap(self, u):
+    def lidar_gap(self, u, margin=SIDE_MARGIN, hits=1):
         """车身（四周外扩 SIDE_MARGIN 的矩形）沿单位方向 u 平移多远会碰到障碍点。
         等价于障碍点沿 -u 方向的射线与矩形求交（slab 法）；车身侧旁、平移时擦肩而过的点不算。"""
         if not len(self.pts):
             return math.inf
         fp = self.footprint
-        lo = np.array([fp["back"] - SIDE_MARGIN, fp["right"] - SIDE_MARGIN])
-        hi = np.array([fp["front"] + SIDE_MARGIN, fp["left"] + SIDE_MARGIN])
+        lo = np.array([fp["back"] - margin, fp["right"] - margin])
+        hi = np.array([fp["front"] + margin, fp["left"] + margin])
         t_in = np.zeros(len(self.pts))
         t_out = np.full(len(self.pts), np.inf)
         for k in (0, 1):
@@ -173,7 +183,9 @@ class Safety:
             t_in = np.maximum(t_in, np.minimum(t1, t2))
             t_out = np.minimum(t_out, np.maximum(t1, t2))
         hit = t_in <= t_out
-        return float(t_in[hit].min()) if hit.any() else math.inf
+        if hit.sum() < hits:
+            return math.inf
+        return float(np.partition(t_in[hit], hits - 1)[hits - 1])      # 第 hits 近的那个
 
     def us_gap(self, u):
         heading = math.degrees(math.atan2(u[1], u[0]))
@@ -181,43 +193,94 @@ class Safety:
                 and abs((ULTRASONIC[k][0] - heading + 180) % 360 - 180) < 60]
         return min(gaps) if gaps else (math.inf, "")
 
-    def limit(self, vx, vy, wz):
-        """返回限速后的 (vx, vy, wz) 和原因（不限速时为空）。"""
+    def limit(self, vx, vy, wz, narrow=False):
+        """返回限速后的 (vx, vy, wz) 和原因（不限速时为空）。narrow：过窄门，运动通道两侧余量用 SIDE_MARGIN_NARROW。"""
+        narrow = narrow and NARROW_ENABLED
         now = time.time()
         if now - self.lidar_t > STALE or now - self.us_t > STALE:
-            self.last = {"reason": "雷达或超声波数据中断，禁止运动"}
+            src = "雷达" if now - self.lidar_t > STALE else "超声波"
+            self.last = {"reason": f"{src}数据中断，禁止运动", "lin_scale": 0.0, "rot_scale": 0.0,
+                         "lin_src": "stale", "rot_src": "stale"}
             return 0.0, 0.0, 0.0, self.last["reason"]
 
         reasons = []
         v = math.hypot(vx, vy)
         lin_scale = 1.0
         lg = ug = math.inf
-        uk = ""
-        if v > 1e-3:
+        uk = lin_src = rot_src = ""
+        lat_scale = None            # narrow 时横向分量单独限
+        if narrow and v > 1e-3:
+            # 过窄门：车头已对正门的轴线，前进（底盘 x）与对中的横移（底盘 y）分开看。
+            # 前进照常（停车距离不变，只是通道两侧余量收窄）；横移慢、离障碍 NARROW_SIDE_STOP 才停
+            lat_scale = 1.0
+            if abs(vy) > 1e-3:
+                vy = max(-NARROW_SIDE_V, min(NARROW_SIDE_V, vy))
+                gy = self.lidar_gap(np.array([0.0, math.copysign(1.0, vy)]), 0.0)
+                lat_scale = min(1.0, v_allow(gy, NARROW_SIDE_STOP) / abs(vy))
+                if lat_scale < 1:
+                    reasons.append(f"{'停止' if lat_scale == 0 else '减速'}横移：侧面障碍（雷达 {gy:.2f} m）")
+            if abs(vx) > 1e-3:
+                u = np.array([math.copysign(1.0, vx), 0.0])
+                lg = self.lidar_gap(u, SIDE_MARGIN_NARROW, NARROW_HITS)
+                ug, uk = self.us_gap(u)
+                va_l, va_u = v_allow(lg, LIDAR_STOP), v_allow(ug, NARROW_US_STOP)
+                lin_scale = min(1.0, min(va_l, va_u) / abs(vx))
+                if lin_scale < 1:
+                    lin_src = "lidar" if va_l <= va_u else "us"
+                    src = f"雷达 {lg:.2f} m" if lin_src == "lidar" else f"超声波{ULTRASONIC[uk][1]} {ug:.2f} m"
+                    reasons.append(f"{'停止' if lin_scale == 0 else '减速'}：运动方向障碍（{src}）")
+            else:
+                lin_scale = lat_scale
+                lin_src = "lidar" if lat_scale < 1 else ""
+        elif v > 1e-3:
             u = np.array([vx, vy]) / v
             lg = self.lidar_gap(u)
             ug, uk = self.us_gap(u)
             va_l, va_u = v_allow(lg, LIDAR_STOP), v_allow(ug, US_STOP)
             lin_scale = min(1.0, min(va_l, va_u) / v)
             if lin_scale < 1:
-                src = f"雷达 {lg:.2f} m" if va_l <= va_u else f"超声波{ULTRASONIC[uk][1]} {ug:.2f} m"
+                lin_src = "lidar" if va_l <= va_u else "us"     # 是哪种传感器在限制前进（网页显示、控制记录用）
+                src = f"雷达 {lg:.2f} m" if lin_src == "lidar" else f"超声波{ULTRASONIC[uk][1]} {ug:.2f} m"
                 reasons.append(f"{'停止' if lin_scale == 0 else '减速'}：运动方向障碍（{src}）")
 
         rot_scale = 1.0
-        if abs(wz) > 1e-3:
+        rot_clear = us_min = math.inf
+        us_min_name = ""
+        if narrow and abs(wz) > 1e-3:
+            # 过窄门：只允许很慢地把车头修正一两度（车身角每度往外多占 0.5 cm）。门洞里车身扫过的圆必然碰到门框、
+            # 侧面超声波离门框只有几厘米（低于量程，读数 0.02 m 之类不可信），平时那两条判据在这里恒为"禁止"；
+            # 改为只看雷达：车身四周 NARROW_ROT_GAP 内没有点才转
+            wz = max(-NARROW_W_MAX, min(NARROW_W_MAX, wz))
+            fp, g = self.footprint, NARROW_ROT_GAP
+            p = self.pts
+            near = len(p) and bool(np.any((p[:, 0] > fp["back"] - g) & (p[:, 0] < fp["front"] + g)
+                                          & (p[:, 1] > fp["right"] - g) & (p[:, 1] < fp["left"] + g)))
+            if near:
+                rot_scale, rot_src = 0.0, "lidar"
+                reasons.append(f"禁止转向：车身 {g * 100:.0f} cm 内有障碍（雷达）")
+        elif abs(wz) > 1e-3:
             r = np.hypot(self.pts[:, 0], self.pts[:, 1]) if len(self.pts) else np.array([math.inf])
-            rot_scale = ramp(float(r.min()) - self.sweep_r, ROT_STOP, ROT_SLOW)
-            us_min = min((d for d in self.us.values() if d is not None), default=math.inf)
-            if us_min < US_ROT_STOP:
-                rot_scale = 0.0
+            rot_clear = float(r.min()) - self.sweep_r       # 最近的雷达点到车身扫过的圆还有多远
+            rot_scale = ramp(rot_clear, ROT_STOP, ROT_SLOW)
             if rot_scale < 1:
-                reasons.append(f"{'禁止' if rot_scale == 0 else '减慢'}转向：车身旋转范围内有障碍")
+                rot_src = "lidar"
+            us_min, us_min_name = min(((d, k) for k, d in self.us.items() if d is not None), default=(math.inf, ""))
+            if us_min < US_ROT_STOP:
+                rot_scale, rot_src = 0.0, "us"
+            if rot_scale < 1:
+                src = (f"超声波{ULTRASONIC[us_min_name][1]} {us_min:.2f} m" if rot_src == "us"
+                       else f"雷达，离车身扫过的圆 {rot_clear:.2f} m")
+                reasons.append(f"{'禁止' if rot_scale == 0 else '减慢'}转向：车身旋转范围内有障碍（{src}）")
 
         self.last = {"lidar_gap": None if math.isinf(lg) else round(lg, 3),
                      "us_gap": None if math.isinf(ug) else round(ug, 3), "us_name": uk,
                      "lin_scale": round(lin_scale, 2), "rot_scale": round(rot_scale, 2),
+                     "lin_src": lin_src, "rot_src": rot_src, "narrow": bool(narrow),
+                     "rot_clear": None if math.isinf(rot_clear) else round(rot_clear, 3),
+                     "us_min": None if math.isinf(us_min) else round(us_min, 3), "us_min_name": us_min_name,
                      "reason": "；".join(reasons)}
-        return vx * lin_scale, vy * lin_scale, wz * rot_scale, self.last["reason"]
+        return (vx * lin_scale, vy * (lin_scale if lat_scale is None or abs(vx) <= 1e-3 else lat_scale), wz * rot_scale,
+                self.last["reason"])
 
     def scan(self):
         """给网页画俯视图：障碍点、超声波读数、车身轮廓。"""

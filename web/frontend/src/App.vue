@@ -6,6 +6,7 @@ import LiveMap from './components/LiveMap.vue'
 import SessionList from './components/SessionList.vue'
 import CameraView from './components/CameraView.vue'
 import ExplorePanel from './components/ExplorePanel.vue'
+import FencePanel from './components/FencePanel.vue'
 
 const status = ref({ status: 'connecting', sessions: [] })
 const pending = ref('')       // 本地操作进行中的提示
@@ -61,6 +62,16 @@ async function onToggleExplore() {
   refreshExplore()
 }
 
+// 禁行线：录制中在实时地图上画，explorer 规划时当墙（圈定自主建图的范围）
+const fenceMode = ref(false)
+const fenceMsg = ref('')
+async function fenceAct(op, body) {
+  const r = await exploreAction(op, body).catch(e => ({ ok: false, msg: String(e) }))
+  fenceMsg.value = r.ok ? '' : (r.msg || '操作失败')
+  refreshExplore()
+}
+watch(recording, r => { if (!r) fenceMode.value = false })
+
 async function onCancelStop() {
   const r = await exploreAction('cancel')
   if (!r.ok) actionError.value = r.msg
@@ -93,6 +104,7 @@ async function onReleaseEstop() {
 }
 function onKeyDown(e) {
   if (e.key === ' ' && e.target.tagName !== 'INPUT') { e.preventDefault(); onEstop() }
+  if (e.key === 'Escape') fenceMode.value = false
 }
 
 async function onStart() {
@@ -176,11 +188,18 @@ onUnmounted(() => {
       @toggle-explore="onToggleExplore"
       @stop="onStop"
     />
-    <ExplorePanel v-if="recording" class="exp" :explore="explore" @cancel-stop="onCancelStop" />
+    <ExplorePanel v-if="recording" class="exp" :explore="explore" @cancel-stop="onCancelStop">
+      <FencePanel :fences="explore?.fences || []" :drawing="fenceMode" :disabled="!explore"
+                  hint="在实时地图上画线当墙：自主建图不会越过，线另一侧不去采。生成导航地图时会带过去；人工遥控不受限。"
+                  @toggle="fenceMode = !fenceMode" @remove="id => fenceAct('fence/delete', { id })"
+                  @clear="fenceAct('fence/clear', {})" />
+      <div v-if="fenceMsg" class="estop-msg">{{ fenceMsg }}</div>
+    </ExplorePanel>
     <CameraView class="cam" :active="recording" :main-camera="status.main_camera" />
     <SessionList class="list" :sessions="status.sessions || []" :data-root="status.data_root" />
     <section class="map">
-      <LiveMap :recording="recording" :explore="recording ? explore : null" />
+      <LiveMap :recording="recording" :explore="recording ? explore : null" :fence-mode="fenceMode"
+               @fence="seg => fenceAct('fence', seg)" />
     </section>
   </main>
 </template>

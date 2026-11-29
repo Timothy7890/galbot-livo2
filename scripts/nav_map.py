@@ -190,6 +190,8 @@ def build(session, name, prog, from_bag=False):
         g = np.load(gnpz)
         G = dict(hits=g["hits"], free=g["free"], i0=int(g["i0"]), j0=int(g["j0"]), n=int(g["n"]),
                  res=float(g["res"]), floor_z=float(g["floor_z"]))
+        if "off" in g:
+            G["off"] = g["off"]
         if os.path.exists(cnpz):
             source = "explore_grid.npz + explore_cloud.npz"
             c = np.load(cnpz)
@@ -215,7 +217,7 @@ def build(session, name, prog, from_bag=False):
         st0, (i0, j0) = grid.state()
         i1, j1 = i0 + st0.shape[0], j0 + st0.shape[1]
         G = dict(hits=grid.hits[i0:i1, j0:j1], free=grid.free[i0:i1, j0:j1], i0=i0, j0=j0, n=grid.n,
-                 res=eg.RES, floor_z=floor_z)
+                 res=eg.RES, floor_z=floor_z, off=grid.pack_off(i0, i1, j0, j1))
         min_hits = MIN_HITS_BAG
     st = grid_state(G["hits"], G["free"])
 
@@ -267,6 +269,11 @@ def main():
             f.write(res["png"])
         with open(os.path.join(tmp, "meta.json"), "w") as f:
             json.dump(res["meta"], f, ensure_ascii=False, indent=1)
+        # 禁行线：重新生成时沿用原地图上的；第一次生成时把录制中画的（<录制目录>/fences.json，同一个坐标系）带过来
+        for src in (os.path.join(out, "fences.json"), os.path.join(session, "fences.json")):
+            if os.path.exists(src):
+                shutil.copy(src, os.path.join(tmp, "fences.json"))
+                break
         # 原有地图不删，改名为 nav.<原生成时间> 留底，再换上新的
         if os.path.isdir(out):
             os.rename(out, f"{out}.{time.strftime('%Y%m%d_%H%M%S', time.localtime(os.path.getmtime(out)))}")

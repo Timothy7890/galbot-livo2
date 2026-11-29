@@ -15,6 +15,8 @@
     error     位姿跳变（定位跑飞）等，已退出自主建图，可检查后重新进入
 
 进入 / 退出 / 取消停止：POST /enable（可带 {"strategy": ...}）、/disable、/cancel（web/server.py 转发自 7010 页面）。
+禁行线（人工在地图上画的"墙"，用来圈定采集范围）：POST /fence {"a": [x, y], "b": [x, y]}、/fence/delete {"id"}、/fence/clear；
+规划时把线当障碍（explore_grid.apply_fences），线另一侧的边界到不了就不去。存在 <录制目录>/fences.json，生成导航地图时带过去。
 7011 上有人按方向键（人工接管）立即退出自主建图；7011 急停期间暂停，解除后继续。
 卡住（一段时间几乎没动或一直被避障挡住）：后退一点、把目标拉黑、换下一个。位姿中断则暂停。
 定位监控：FAST-LIVO2 的里程计带数据时间戳（改过的 FAST-LIVO2），位姿比数据落后超过 MAX_POSE_LAG（处理不过来）就暂停等它追上，
@@ -61,6 +63,33 @@ TURN_GAIN = 1.2             # 车头朝向前进方向的转向增益
 TURN_IN, TURN_OUT = math.radians(45), math.radians(15)   # 偏离超过 45° 先原地转向，转到 15° 内再走（滞回）
 MIN_TURN_W = 0.3            # 原地转向的最小角速度，避免转到最后拖拖拉拉 (rad/s)
 ROT_BLOCKED = 0.3           # 7011 把转向限到原来的这个比例以下，视为此处转不开
+ROT_FREE = 0.6              # 转向被限到这个比例以下就不停下来原地转：沿路线平移着走（车头不必朝前），边走边按允许的速度转
+SHIFT_V = 0.2               # 那样平移时的速度上限 (m/s)：横着、倒着走，慢一点
+TIGHT_AFTER, TIGHT_TIME = 0.8, 4.0     # 前进被避障停死这么久，之后这么长时间改为"贴着路线走"
+TIGHT_LOOKAHEAD = 0.4       # 贴着路线走时的前视距离 (m)：平时前视 1 m 左右、走的是弦，过拐点会比规划的路线更靠内侧，
+                            # 车身通道（0.7 m 宽）就可能擦到墙角被停死；规划的路线本身是留了余量的，照着它走就过得去
+DOOR_V = 0.25               # 穿门速度上限 (m/s)
+DOOR_ENTER = 0.25           # 离门前预备点这么近（沿门的轴线）就进入穿门 (m)
+DOOR_ALIGN = math.radians(12)       # 穿门前车头与门的轴线对到这个角度以内
+DOOR_ALIGN_WAIT = 3.0       # 在预备点对正时一直被避障挡着转不动，超过这么久就不对了，按当前朝向平移穿过去 (s)
+DOOR_LAT_GAIN, DOOR_LAT_MAX = 1.5, 0.2      # 穿门时偏离中线：横移修正（不转车头），增益 (1/s) 与速度上限 (m/s)
+DOOR_LAT_TOL = 0.15         # 偏离中线超过这么多就先不往前（只横移对中）：斜着往门里走，车身通道会扫到门框被避障停住 (m)
+DOOR_YAW_GAIN, DOOR_W_MAX = 1.5, 0.4        # 穿门时车头朝向的小修正
+# 窄门（explore_grid.INFLATE_SLIM：车身两侧各只有 5–10 cm）：更慢，对得更正、更中才往前；7011 的运动通道余量同时收窄（narrow）
+SLIM_V = 0.15               # 穿窄门速度上限 (m/s)
+SLIM_ALIGN = math.radians(4)        # 车头与门的轴线对到这个角度以内才进（车身前角每偏 1° 往外多占 0.5 cm）
+SLIM_LAT_TOL = 0.06         # 偏离中线超过这么多就先不往前 (m)
+SLIM_SCAN_BACK = 0.45       # 按实际障碍对中时，车身后面看这么远 (m)（车身本身 0.3）
+SLIM_LAT_MAX = 0.1          # 穿窄门时横移修正的速度上限 (m/s)
+SLIM_SIDE_CAP = 0.5         # 一侧障碍比这更远就按这么远算 (m)
+SLIM_SCAN_PERIOD = 0.1      # 读障碍点的间隔 (s)
+SLIM_KTH = 3                # 每侧取第几近的障碍点
+SLIM_MEDIAN = 5             # 偏离与净宽取最近这么多次测量的中位数（单帧有 ±4 cm 的抖动，横移指令会跟着左右跳）
+SLIM_W_MAX = 0.12           # 穿窄门时车头修正的角速度上限 (rad/s)
+SLIM_SCAN_ANGLES = [math.radians(d) for d in (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6)]     # 实时量门洞时试的方向（相对地图上的轴线）
+SLIM_LIVE_MIN = 0.66        # 实时雷达量出的门洞净宽小于这么多就不进 (m)：地图上量的是建图时的门，此刻门可能关小了、门口多了东西
+SLIM_REFUSE_WAIT = 3.0      # 连续这么久都不够宽，放弃这扇门（按"卡住"处理：退开、换目标）(s)
+CTRL_LOG_PERIOD = 0.5       # 控制记录（explore_ctrl.jsonl）的间隔 (s)
 ARRIVE = 0.3                # 到达目标的距离 (m)
 REPLAN = 1.0                # 重新规划间隔 (s)
 STUCK_TIME, STUCK_DIST = 8.0, 0.05  # 这么久内移动不到这么远算卡住
@@ -101,16 +130,49 @@ def densify(corners, step=0.1):
     return out, idx
 
 
-def away_from_obstacle(speed):
-    """读 7011 当前障碍点，返回朝远离最近障碍点方向的平移速度 (vx, vy)；读不到返回 None。"""
+def scan_points():
+    """7011 避障此刻用的障碍点（底盘系，Nx2）；读不到返回 None。"""
     try:
         with urllib.request.urlopen(TELEOP_SCAN, timeout=0.2) as r:
             pts = json.loads(r.read()).get("pts") or []
     except (OSError, ValueError):
         return None
-    if not pts:
+    return np.array(pts, float).reshape(-1, 2) if pts else np.zeros((0, 2))
+
+
+def side_offset(pts, err, ahead):
+    """过窄门时按实际看到的障碍对中：返回机器人偏在两侧障碍正中的左边多少 (m，左为正)；两侧都没有近的障碍返回 None。
+    pts：底盘系障碍点；err：门的轴线朝向 - 车头朝向；ahead：沿轴线往前看多远 (m)，取到门后预备点为止。
+    看的是前面整段门洞两侧各自最靠里的障碍（直着穿过去要从它们中间过），所以在门前预备点就已经对着真正的门洞对中，
+    不是走到跟前才发现偏了——门洞里两侧只有几厘米，避障不让再往旁边挪多少。一侧没有障碍时按 SLIM_SIDE_CAP 算。
+    地图上的门中线有半格（5 cm）的量化误差，而窄门两侧总共只有十几厘米，所以要看实际的障碍。"""
+    if pts is None or not len(pts):
         return None
-    p = np.array(pts)
+    # 地图上的轴线（两个预备点的连线，预备点只能落在格心）和真正的门洞能差两三度；门旁有一两米长的隔板时，
+    # 差 2° 就会把门洞少算七八厘米。所以在它 ±6° 内再找一次两侧最宽的方向，按那个方向量
+    best = None
+    for da in SLIM_SCAN_ANGLES:
+        c, s = math.cos(-err - da), math.sin(-err - da)         # 底盘系 → 门的轴线系
+        ax, ay = c * pts[:, 0] - s * pts[:, 1], s * pts[:, 0] + c * pts[:, 1]
+        m = (ax > -SLIM_SCAN_BACK) & (ax < ahead) & (np.abs(ay) > 0.2)
+        left, right = ay[m & (ay > 0)], -ay[m & (ay < 0)]
+        # 每侧取第 SLIM_KTH 近的点，不取最近的那一个：门框边缘常有个别"拖尾"的飞点飘在门洞里，
+        # 取最近点会把 0.8 m 的门量成 0.6–0.77 m 来回跳（20261115_221757）
+        kth = lambda v: float(np.partition(v, SLIM_KTH - 1)[SLIM_KTH - 1]) if len(v) >= SLIM_KTH else SLIM_SIDE_CAP
+        dl, dr = min(SLIM_SIDE_CAP, kth(left)), min(SLIM_SIDE_CAP, kth(right))
+        if best is None or dl + dr > best[0] + 1e-6:
+            best = (dl + dr, dl, dr)
+    _, dl, dr = best
+    if dl >= SLIM_SIDE_CAP and dr >= SLIM_SIDE_CAP:
+        return None
+    return (dr - dl) / 2, (dl + dr if dl < SLIM_SIDE_CAP and dr < SLIM_SIDE_CAP else None)
+
+
+def away_from_obstacle(speed):
+    """读 7011 当前障碍点，返回朝远离最近障碍点方向的平移速度 (vx, vy)；读不到返回 None。"""
+    p = scan_points()
+    if p is None or not len(p):
+        return None
     x, y = p[int(np.argmin(np.hypot(p[:, 0], p[:, 1])))]
     n = math.hypot(x, y) or 1.0
     return -speed * x / n, -speed * y / n
@@ -158,6 +220,25 @@ class Explorer:
         self.stop_at = None         # 倒计时结束时间
         self.goal = None            # 世界坐标 (x, y)
         self.turning = False        # 原地转向中（滞回）
+        self.slim_doors = set()     # 其中的窄门：门后预备点（世界坐标）的集合
+        self.slim_scan_t, self.slim_lat = 0.0, None     # 上次读障碍点的时间、当时算出的偏离
+        self.slim_width = None      # 当时量出的门洞净宽 (m)
+        self.slim_hist = deque(maxlen=SLIM_MEDIAN)      # 最近几次 side_offset 的结果
+        self.slim_refuse_t0 = None  # 实时量出的门洞不够宽，从什么时候开始
+        self.narrow = False         # 此刻正在直穿窄门：发给 7011 的指令带 narrow
+        self.doors = []             # 路线上的门 [(门前预备点, 门后预备点)]，世界坐标；explore_grid.build_path 给出
+        self.mode = ""              # 跟随方式（网页与记录用）：""正常 / turn 原地转向 / shift 转向受限、平移着走 /
+                                    # door_align 门前对正 / door 穿门
+        self.door_t0 = None         # 开始在门前对正的时间
+        self.door_skip = False      # 这扇门对不正（转不动），按当前朝向平移穿过
+        self.ctrl_t = 0.0
+        self.ctrl_file = None
+        self.fences = []            # 禁行线 [{"id", "a": [x, y], "b": [x, y]}]，世界坐标
+        self.fence_file = os.path.join(self.session, "fences.json") if self.session else None
+        self.load_fences()
+        self.corner_passed = None   # 已经"到过跟前"的拐点：之后前视点可以越过它，不再回头瞄它
+        self.lin_block_t0 = None    # 前进开始被避障停死的时间
+        self.tight_until = 0.0      # 在此之前贴着路线走
         self.corner_idx = []        # 各拐点在 self.path 中的下标
         self.corners = []           # 规划路线的拐点（世界坐标），网页显示用
         self.path = []              # 拐点之间每 0.1 m 插值，跟随用
@@ -309,6 +390,7 @@ class Explorer:
             was = self.enabled
             self.enabled = False
             self.goal, self.path, self.corners = None, [], []
+            self.doors, self.mode, self.slim_doors, self.narrow = [], "", set(), False
             if self.state != "error":
                 self.state, self.msg = "idle", why
         if was and stop_robot:
@@ -322,6 +404,56 @@ class Explorer:
                 return False, "没有在倒计时"
             self.stop_at, self.state, self.msg = None, "idle", "已取消自动停止，录制继续"
         return True, self.msg
+
+    # ------------------------------------------------------------ 禁行线（网页调用）
+    def load_fences(self):
+        try:
+            with open(self.fence_file) as f:
+                self.fences = [{"id": int(d["id"]), "a": [float(v) for v in d["a"][:2]], "b": [float(v) for v in d["b"][:2]]}
+                               for d in json.load(f)["fences"]]
+        except (OSError, TypeError, ValueError, KeyError):
+            self.fences = []
+
+    def save_fences(self):
+        if not self.fence_file:
+            return
+        tmp = self.fence_file + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"fences": self.fences}, f)
+        os.replace(tmp, self.fence_file)
+
+    def add_fence(self, a, b):
+        a, b = [round(float(v), 3) for v in a[:2]], [round(float(v), 3) for v in b[:2]]
+        if not all(math.isfinite(v) for v in a + b):
+            return False, "坐标无效"
+        length = math.hypot(b[0] - a[0], b[1] - a[1])
+        if length < 0.2:
+            return False, "线太短（不到 0.2 m），没有添加"
+        with self.lock:
+            fid = max([f["id"] for f in self.fences], default=0) + 1
+            self.fences = self.fences + [{"id": fid, "a": a, "b": b}]
+            self.save_fences()
+        rospy.loginfo("添加禁行线 %d：(%.2f, %.2f) – (%.2f, %.2f)，长 %.1f m", fid, a[0], a[1], b[0], b[1], length)
+        return True, f"已添加禁行线 {fid}（长 {length:.1f} m）"
+
+    def del_fence(self, fid):
+        with self.lock:
+            n = len(self.fences)
+            self.fences = [f for f in self.fences if f["id"] != int(fid)]
+            if len(self.fences) == n:
+                return False, "没有这条禁行线"
+            self.save_fences()
+        return True, f"已删除禁行线 {int(fid)}"
+
+    def clear_fences(self):
+        with self.lock:
+            n, self.fences = len(self.fences), []
+            self.save_fences()
+        return True, f"已清空 {n} 条禁行线"
+
+    def fence_cells(self, local):
+        """禁行线 → 局部格坐标的线段，给 explore_grid.apply_fences。"""
+        return [(local(f["a"]), local(f["b"])) for f in self.fences]
 
     def fail(self, why):
         """调用方需持有 self.lock。"""
@@ -347,6 +479,7 @@ class Explorer:
         st, (i0, j0) = grid.state()
         if st is None:
             return
+        sub = grid.sub()
         self.grid_png = eg.render(st)
         h, w = st.shape
         self.grid_meta = {"x0": (i0 - grid.n / 2) * eg.RES, "y0": (j0 - grid.n / 2) * eg.RES,
@@ -358,8 +491,12 @@ class Explorer:
             keep_goal = local(self.goal) if self.goal and enabled else None
             keep_path = [local(c) for c in self.corners] if self.corners and enabled else None
             strategy, region = self.strategy, self.region
+            keep_doors = [(local(e), local(x)) for e, x in self.doors] if enabled else []
+            fences = self.fence_cells(local)
+        st = eg.apply_fences(st, fences, keep=local(pose[:2]))      # 禁行线当墙（栅格图 grid_png 不带，网页另画）
         res = eg.plan(st, local(pose[:2]), bl, local(self.home) if self.going_home else None, keep_goal, keep_path,
-                      strategy=strategy, heading=pose[2], region=region, origin=tuple(grid.center((i0, j0))))
+                      strategy=strategy, heading=pose[2], region=region, origin=tuple(grid.center((i0, j0))),
+                      keep_doors=keep_doors, sub=sub)
         with self.lock:
             self.frontiers = [(to_world(c), n) for c, n in res.get("frontiers", [])]
             if not enabled or state not in ("explore", "home") or not self.enabled:
@@ -373,6 +510,9 @@ class Explorer:
                     self.region_switches += 1
                 self.corners = [to_world(c) for c in res["path"]]
                 self.path, self.corner_idx = densify(self.corners)
+                if "doors" in res:      # 沿用原路线时没有这一项：门不变
+                    self.doors = [(to_world(e), to_world(x)) for e, x in res["doors"]]
+                    self.slim_doors = {d[1] for d, s in zip(self.doors, res.get("doors_slim", [])) if s}
                 self.goal = goal
                 self.msg = (f"前往{self.HOME_LABEL}，剩余 {res['length']:.1f} m" if self.going_home
                             else f"{eg.STRATEGIES[self.strategy]}：前往第 {self.goals_done + 1} 个边界，"
@@ -389,7 +529,8 @@ class Explorer:
         if DRY_RUN:
             self.feedback = {"ok": True}
             return True
-        body = json.dumps({"vx": vx, "vy": vy, "wz": wz, "safe": True, "source": "explore"}).encode()
+        body = json.dumps({"vx": vx, "vy": vy, "wz": wz, "safe": True, "source": "explore",
+                           "narrow": self.narrow}).encode()
         req = urllib.request.Request(TELEOP, data=body, method="POST", headers={"Content-Type": "application/json"})
         t0 = time.perf_counter()
         try:
@@ -406,28 +547,120 @@ class Explorer:
         self.lat.append((time.perf_counter() - t0) * 1000)
         return self.feedback.get("ok", False)
 
+    def active_door(self, pose):
+        """机器人此刻是否在某扇门的"门前预备点 → 门后预备点"这一段上。
+        返回 (沿轴线走了多远, 偏离中线多少（左为正）, 段长, 轴线朝向, 轴线单位向量, 是否窄门) 或 None。"""
+        x, y, _ = pose
+        for e, xo in self.doors:
+            if xo not in self.corners:          # 门后预备点已经过了（或路线换了）
+                continue
+            dx, dy = xo[0] - e[0], xo[1] - e[1]
+            L = math.hypot(dx, dy)
+            if L < 1e-3:
+                continue
+            ux, uy = dx / L, dy / L
+            s_ = (x - e[0]) * ux + (y - e[1]) * uy
+            lat = -(x - e[0]) * uy + (y - e[1]) * ux
+            if -DOOR_ENTER <= s_ <= L - 0.05 and abs(lat) <= (0.6 if s_ < DOOR_ENTER + 0.2 else 0.45):
+                return s_, lat, L, math.atan2(uy, ux), (ux, uy), xo in self.slim_doors
+        return None
+
     def follow(self, pose):
-        """纯追踪：返回 (vx, vy, wz) 或 None（已到达）。
-        车头朝前进方向走（看着自然，相机画面也稳）：偏离大时先原地转向，偏离小时边走边转。
-        只有此处转不开（避障禁止转向，如贴着障碍）时，才利用全向底盘朝前视点平移，挪到能转的地方再转。
-        规划会把拐点和目标放在能转身的地方，所以平移只是兜底。"""
+        """跟随路线：返回 (vx, vy, wz) 或 None（已到达）。
+        平时车头朝前进方向走（看着自然，相机画面也稳）：偏离大时先原地转向，偏离小时边走边转。
+        转向被避障限制（旁边有障碍，见 web/safety.py：中心离障碍 0.56 m 以内减速、0.39 m 以内禁止）时不在原地干等：
+        利用全向底盘沿路线平移（车头不必朝前，倒着也行），同时按避障允许的速度继续转，到宽敞处自然转过来。
+        死胡同、贴着障碍的拐弯都靠这个出来。
+        过门：在门前预备点（宽敞处）把车头对正门的轴线，然后沿轴线直线穿过，偏离中线用横移修正、不转车头。"""
         x, y, yaw = pose
         if self.goal is None:
             return 0.0, 0.0, 0.0
         # 先判到达：已在目标处时路径只有一个点
         if math.hypot(self.goal[0] - x, self.goal[1] - y) < ARRIVE:
+            self.mode = ""
             return None
         if len(self.path) < 2:
             return 0.0, 0.0, 0.0
+        lim = self.feedback.get("limit") or {}
+        rot_scale = lim.get("rot_scale", 1.0) if abs(self.cmd[2]) > 0.05 else None     # 上一拍没发转向就不知道
+        now = time.time()
+        if math.hypot(self.cmd[0], self.cmd[1]) > 0.02 and lim.get("lin_scale", 1.0) == 0:
+            self.lin_block_t0 = self.lin_block_t0 or now
+            if now - self.lin_block_t0 > TIGHT_AFTER:
+                self.tight_until = now + TIGHT_TIME
+        else:
+            self.lin_block_t0 = None
+        tight = now < self.tight_until
+
+        door = self.active_door(pose)
+        self.narrow = False
+        if door is None:
+            self.door_t0, self.door_skip, self.slim_refuse_t0 = None, False, None
+            self.slim_hist.clear()
+            self.slim_lat = self.slim_width = None
+        else:
+            s_, lat, L, ayaw, (ux, uy), slim = door
+            align, lat_tol = (SLIM_ALIGN, SLIM_LAT_TOL) if slim else (DOOR_ALIGN, DOOR_LAT_TOL)
+            err = wrap(ayaw - yaw)
+            if slim and abs(err) < 2 * SLIM_ALIGN:        # 车头大致对正以后，按实际看到的两侧障碍对中
+                if now - self.slim_scan_t > SLIM_SCAN_PERIOD:
+                    so = side_offset(scan_points(), err, min(2.8, L - s_ + 0.3))
+                    self.slim_scan_t = now
+                    self.slim_hist.append(so)
+                    ok = [h for h in self.slim_hist if h is not None]
+                    wd = [h[1] for h in ok if h[1] is not None]
+                    self.slim_lat = float(np.median([h[0] for h in ok])) if len(ok) >= 2 else None
+                    self.slim_width = float(np.median(wd)) if len(wd) >= 3 else None
+                if self.slim_lat is not None:
+                    lat = self.slim_lat
+                too_narrow = self.slim_width is not None and self.slim_width < SLIM_LIVE_MIN
+                self.slim_refuse_t0 = (self.slim_refuse_t0 or now) if too_narrow else None
+            else:
+                too_narrow, self.slim_refuse_t0 = False, None
+            lat_max = SLIM_LAT_MAX if slim else DOOR_LAT_MAX
+            side = -max(-lat_max, min(lat_max, DOOR_LAT_GAIN * lat))      # 朝中线横移（世界系里沿门的左法向）
+            c_, s2 = math.cos(yaw), math.sin(yaw)
+
+            def body(fwd):          # 沿轴线 fwd、朝中线 side → 底盘系速度
+                wx, wy = fwd * ux - side * uy, fwd * uy + side * ux
+                return c_ * wx + s2 * wy, -s2 * wx + c_ * wy
+
+            if abs(err) > align and not self.door_skip and s_ < DOOR_ENTER + 0.2:
+                if self.door_t0 is None:
+                    self.door_t0 = now
+                # 窄门不对正就不进：一直转不动的话停在这里，由"卡住"的处理去退开、换目标
+                if not slim and now - self.door_t0 > DOOR_ALIGN_WAIT and rot_scale is not None and rot_scale < ROT_BLOCKED:
+                    self.door_skip = True       # 预备点处也转不动：不对了
+                else:
+                    # 门前（宽敞处）：原地把车头对正门的轴线，同时横移到中线上；不往前
+                    self.mode, self.turning = "door_align", False
+                    bx, by = body(0.0)
+                    return bx, by, math.copysign(min(W_MAX, max(MIN_TURN_W, TURN_GAIN * abs(err))), err)
+            self.mode, self.turning = "door", False
+            self.narrow = slim
+            v = min(V_MAX, SLIM_V if slim else DOOR_V)
+            if s_ >= 0 or slim:                 # 已到门前预备点：偏离中线多就先别往前，对中了再走
+                v *= max(0.0, 1.0 - abs(lat) / lat_tol)
+            if too_narrow:
+                v = 0.0                         # 实时量出来不够宽：不往前
+            bx, by = body(v)
+            w_max = SLIM_W_MAX if slim else DOOR_W_MAX
+            wz = 0.0 if self.door_skip else max(-w_max, min(w_max, DOOR_YAW_GAIN * err))
+            return bx, by, wz
+
         pts = np.array(self.path)
         d = np.hypot(pts[:, 0] - x, pts[:, 1] - y)
         i = int(np.argmin(d))
         ahead = np.cumsum(np.r_[0, np.hypot(*np.diff(pts[i:], axis=0).T)])
-        k = i + int(np.searchsorted(ahead, LOOKAHEAD))
+        k = i + int(np.searchsorted(ahead, TIGHT_LOOKAHEAD if tight else LOOKAHEAD))
         # 前视点不越过下一个拐点（离拐点还远时就瞄准拐点），否则会从弯道内侧切过去贴上障碍
         nxt = next((c for c in self.corner_idx if c > i), None)
-        if nxt is not None and k > nxt and math.hypot(pts[nxt][0] - x, pts[nxt][1] - y) > CORNER_SNAP:
-            k = nxt
+        if nxt is not None:
+            vtx = (float(pts[nxt][0]), float(pts[nxt][1]))
+            if math.hypot(vtx[0] - x, vtx[1] - y) <= CORNER_SNAP:
+                self.corner_passed = vtx        # 到过跟前就算过了：之后即使离它又远了一点也不再回头瞄它（否则车头来回转）
+            elif k > nxt and self.corner_passed != vtx:
+                k = nxt
         tx, ty = pts[min(k, len(pts) - 1)]
         dx, dy = tx - x, ty - y
         bx = math.cos(yaw) * dx + math.sin(yaw) * dy                # 前视点在底盘系
@@ -436,27 +669,32 @@ class Explorer:
         wz = max(-W_MAX, min(W_MAX, TURN_GAIN * alpha))
         dist = math.hypot(self.goal[0] - x, self.goal[1] - y)
         v = V_MAX * max(0.3, min(1.0, dist / (2.5 * V_MAX)))    # 接近目标时减速
-        n = math.hypot(bx, by)
+        n = math.hypot(bx, by) or 1.0
         if abs(alpha) > TURN_IN:
             self.turning = True
         elif abs(alpha) < TURN_OUT:
             self.turning = False
-        lim = self.feedback.get("limit") or {}
-        rot_blocked = abs(self.cmd[2]) > 0.05 and lim.get("rot_scale", 1.0) < ROT_BLOCKED
-        if self.turning and not rot_blocked:
-            return 0.0, 0.0, math.copysign(max(MIN_TURN_W, abs(wz)), alpha)
-        if self.turning:                # 转不开：朝远离最近障碍的方向挪出转身空间，同时继续尝试转向
-            esc = away_from_obstacle(ESCAPE_V)
-            if esc is not None:
-                return esc[0], esc[1], wz
-            v *= 0.5
-        else:
-            v *= math.cos(alpha)        # 15°~45° 之间边转边减速
+        if tight:
+            # 刚被停死过：贴着规划的路线平移（短前视、车头不必朝前），同时把车头慢慢转向前进方向
+            self.mode = "shift"
+            v = min(v, SHIFT_V)
+            return v * bx / n, v * by / n, (math.copysign(max(MIN_TURN_W, abs(wz)), alpha) if abs(alpha) > TURN_OUT else wz)
+        if self.turning:
+            w_turn = math.copysign(max(MIN_TURN_W, abs(wz)), alpha)
+            if rot_scale is None or rot_scale >= ROT_FREE:
+                self.mode = "turn"
+                return 0.0, 0.0, w_turn
+            self.mode = "shift"                 # 转向受限：平移着沿路线走，边走边转
+            v = min(v, SHIFT_V)
+            return v * bx / n, v * by / n, w_turn
+        self.mode = ""
+        v *= math.cos(alpha)            # 15°~45° 之间边转边减速
         return v * bx / n, v * by / n, wz
 
     def run(self):
         rate = rospy.Rate(10)
         spun, last_yaw = 0.0, None
+        trail = deque(maxlen=40)    # 最近走过的位置（每 5 cm 记一个，约 2 m）：卡住后沿来路退回
         progress = []               # [(时间, x, y)]
         blocked_since = None
         backoff_until, backoff_v = 0.0, (0.0, 0.0)
@@ -473,6 +711,7 @@ class Explorer:
                 continue
             if not enabled:
                 spun, last_yaw = 0.0, None
+                trail.clear()
                 progress.clear()
                 blocked_since, backoff_until = None, 0.0
                 self.yaw_hist.clear()
@@ -541,6 +780,8 @@ class Explorer:
                 self.send(*backoff_v, 0.0)
                 continue
 
+            if not trail or math.hypot(pose[0] - trail[-1][0], pose[1] - trail[-1][1]) > 0.05:
+                trail.append((pose[0], pose[1]))
             cmd = self.follow(pose)
             if cmd is None:             # 到达
                 progress.clear()
@@ -555,10 +796,13 @@ class Explorer:
                     self.goal, self.path, self.corners = None, [], []
                 continue
             self.send(*cmd)
+            self.log_ctrl(now, pose)
 
             # 卡住检测：被避障挡住，或长时间几乎没动
             moving_cmd = math.hypot(cmd[0], cmd[1]) > 0.02
             lim = self.feedback.get("limit") or {}
+            if not moving_cmd:
+                progress.clear()        # 原地转向（掉头、门前对正）本来就不走：不计入"几乎没动"，否则转完刚起步就被判卡住
             if moving_cmd and lim.get("lin_scale", 1) == 0:
                 blocked_since = blocked_since or now
             else:
@@ -568,11 +812,27 @@ class Explorer:
                 progress.pop(0)
             stalled = (moving_cmd and progress and now - progress[0][0] > STUCK_TIME - 0.5
                        and math.hypot(pose[0] - progress[0][1], pose[1] - progress[0][2]) < STUCK_DIST)
-            if (blocked_since and now - blocked_since > BLOCKED_TIME) or stalled:
-                why = "一直被避障挡住" if blocked_since else f"{STUCK_TIME:.0f} s 内几乎没动"
+            refused = self.slim_refuse_t0 is not None and now - self.slim_refuse_t0 > SLIM_REFUSE_WAIT
+            if (blocked_since and now - blocked_since > BLOCKED_TIME) or stalled or refused:
+                why = (f"窄门实测净宽 {self.slim_width:.2f} m，不到 {SLIM_LIVE_MIN} m" if refused
+                       else "一直被避障挡住" if blocked_since else f"{STUCK_TIME:.0f} s 内几乎没动")
+                self.slim_refuse_t0 = None
+                if lim.get("reason") and not refused:
+                    why += f"：{lim['reason']}"
                 n = math.hypot(cmd[0], cmd[1]) or 1.0
-                backoff_v = away_from_obstacle(BACKOFF_V) or (-BACKOFF_V * cmd[0] / n, -BACKOFF_V * cmd[1] / n)
+                # 沿来路退回约 0.4 m：来的路上是走得通的。原来是"朝远离最近障碍的方向退"，在门口、窄道里
+                # 最近的障碍是侧面的墙，那样只会往另一侧墙上挪，退不出来
+                back = next((q for q in reversed(trail) if math.hypot(pose[0] - q[0], pose[1] - q[1]) > 0.4), None)
+                if back is not None:
+                    dx, dy = back[0] - pose[0], back[1] - pose[1]
+                    dn = math.hypot(dx, dy)
+                    c_, s_ = math.cos(pose[2]), math.sin(pose[2])
+                    backoff_v = (BACKOFF_V * (c_ * dx + s_ * dy) / dn, BACKOFF_V * (-s_ * dx + c_ * dy) / dn)
+                    trail.clear()
+                else:
+                    backoff_v = away_from_obstacle(BACKOFF_V) or (-BACKOFF_V * cmd[0] / n, -BACKOFF_V * cmd[1] / n)
                 backoff_until = now + BACKOFF_TIME
+                self.tight_until = now + BACKOFF_TIME + 2 * TIGHT_TIME      # 退开后再试时贴着路线走，不再走弦
                 with self.lock:
                     if self.goal is not None and not self.going_home:
                         self.blacklist.append(self.goal)
@@ -581,6 +841,31 @@ class Explorer:
                 rospy.logwarn(self.msg)
                 progress.clear()
                 blocked_since = None
+
+    def log_ctrl(self, now, pose):
+        """每 CTRL_LOG_PERIOD 记一行控制状态（位姿、目标、跟随方式、指令、实际下发、避障限制及其来源）到
+        <录制目录>/explore_ctrl.jsonl（导航时是 run/nav_logs/nav_ctrl.jsonl）。事后分析"为什么停在这"用：
+        超声波读数不在 raw.bag 里，避障是雷达还是超声波触发的只有这里有。"""
+        if now - self.ctrl_t < CTRL_LOG_PERIOD:
+            return
+        self.ctrl_t = now
+        try:
+            if self.ctrl_file is None:
+                d = self.session or str(PROJECT_DIR / "run" / "nav_logs")
+                if not os.path.isdir(d):
+                    self.ctrl_file = False
+                    return
+                self.ctrl_file = open(os.path.join(d, "explore_ctrl.jsonl" if self.session else "nav_ctrl.jsonl"), "a")
+            if self.ctrl_file:
+                lim = self.feedback.get("limit") or {}
+                self.ctrl_file.write(json.dumps({
+                    "t": round(now, 2), "pose": [round(v, 3) for v in pose], "state": self.state, "mode": self.mode,
+                    "narrow": self.narrow, "slim_width": self.slim_width if self.narrow or self.mode == "door_align" else None,
+                    "goal": self.goal, "cmd": list(self.cmd), "applied": self.feedback.get("applied"),
+                    "limit": lim, "msg": self.msg}, ensure_ascii=False) + "\n")
+                self.ctrl_file.flush()
+        except (OSError, TypeError, ValueError):
+            self.ctrl_file = False
 
     def finish(self):
         """回到起点：退出自主建图，开始停止录制的倒计时。"""
@@ -640,6 +925,7 @@ class Explorer:
         i0, i1, j0, j1 = grid.bbox
         tmp = os.path.join(self.session, "explore_grid.tmp.npz")
         np.savez_compressed(tmp, hits=grid.hits[i0:i1, j0:j1], free=grid.free[i0:i1, j0:j1], i0=i0, j0=j0,
+                            off=grid.pack_off(i0, i1, j0, j1),
                             n=grid.n, res=eg.RES, floor_z=grid.floor_z)
         os.replace(tmp, os.path.join(self.session, "explore_grid.npz"))
 
@@ -655,6 +941,9 @@ class Explorer:
                 "path": self.corners, "frontiers": self.frontiers,
                 "blacklist": self.blacklist, "visited": self.visited, "grid": self.grid_meta, "cmd": self.cmd,
                 "applied": self.feedback.get("applied"),
+                "mode": self.mode if self.enabled else "", "doors": [[list(e), list(x)] for e, x in self.doors] if self.enabled else [],
+                "limit": (self.feedback.get("limit") or {}) if self.enabled else {},
+                "fences": self.fences,
                 "limit_reason": (self.feedback.get("limit") or {}).get("reason") if self.enabled else "",
                 "teleop_msg": self.feedback.get("msg") if self.enabled and not self.feedback.get("ok", True) else "",
                 "v_max": V_MAX, "time_limit_min": TIME_LIMIT / 60, "dry_run": DRY_RUN,
@@ -685,18 +974,30 @@ def serve(ex):
                 self.send_error(404)
 
         def do_POST(self):
-            action = {"/enable": ex.enable, "/disable": ex.disable, "/cancel": ex.cancel_stop}.get(self.path)
-            if action is None:
-                return self.send_error(404)
-            if self.path == "/enable":
-                try:
-                    n = int(self.headers.get("Content-Length") or 0)
-                    body = json.loads(self.rfile.read(n) or b"{}") if n else {}
-                except ValueError:
-                    body = {}
-                ok, msg = ex.enable(body.get("strategy") if isinstance(body, dict) else None)
-            else:
-                ok, msg = action()
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            except ValueError:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            try:
+                if self.path == "/enable":
+                    ok, msg = ex.enable(body.get("strategy"))
+                elif self.path == "/disable":
+                    ok, msg = ex.disable()
+                elif self.path == "/cancel":
+                    ok, msg = ex.cancel_stop()
+                elif self.path == "/fence":
+                    ok, msg = ex.add_fence(body["a"], body["b"])
+                elif self.path == "/fence/delete":
+                    ok, msg = ex.del_fence(body["id"])
+                elif self.path == "/fence/clear":
+                    ok, msg = ex.clear_fences()
+                else:
+                    return self.send_error(404)
+            except (KeyError, TypeError, ValueError, IndexError) as e:
+                ok, msg = False, f"参数错误：{e}"
             self.reply({"ok": ok, "msg": msg}, code=200 if ok else 409)
 
         def log_message(self, *args):

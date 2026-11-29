@@ -73,6 +73,23 @@ export async function navAction(action, body) {
 }
 export const navGridUrl = session => (session ? `api/nav/grid.png?session=${session}` : 'api/nav/grid.png')
 export const navStreamUrl = 'api/nav/stream'
+export async function getNavWaypoints(session) {
+  const r = await fetch(`api/nav/waypoints?session=${encodeURIComponent(session)}`)
+  return r.ok ? r.json() : []
+}
+
+export async function saveNavWaypoint(body) {
+  return navAction('waypoints', body)
+}
+
+export async function deleteNavWaypoint(body) {
+  return navAction('waypoints/delete', body)
+}
+// 某张导航地图上的禁行线（导航没运行时用；运行中在实时状态的 fences 里）
+export async function getNavFences(session) {
+  const r = await fetch(`api/nav/fences?session=${session}`)
+  return r.ok ? r.json() : []
+}
 export async function getNavTraj(session) {
   const r = await fetch(`api/nav/traj?session=${session}`)
   return r.ok ? r.json() : []

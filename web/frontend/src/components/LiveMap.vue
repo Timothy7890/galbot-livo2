@@ -4,7 +4,15 @@ import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { exploreGridUrl, liveUrl } from '../api.js'
 import { colorOf, legendGradient, Z_MIN, Z_MAX } from '../colormap.js'
 
-const props = defineProps({ recording: Boolean, explore: { type: Object, default: null } })
+const props = defineProps({
+  recording: Boolean,
+  explore: { type: Object, default: null },
+  fenceMode: Boolean,          // 画禁行线：按下、拖到另一端松开，emit('fence', { a, b })
+})
+const emit = defineEmits(['fence'])
+let fenceDrag = null          // 正在画的禁行线 { a: [x, y], b: [x, y], sx, sy }
+watch(() => props.fenceMode, () => { fenceDrag = null; needDraw = true })
+const screenToWorld = (sx, sy) => [view.vx + (sx - W / 2) / view.scale, view.vy - (sy - H / 2) / view.scale]
 
 const TILE = 256
 const EMPTY = -32768
@@ -269,6 +277,20 @@ function draw() {
     ctx.restore()
   }
 
+  // 禁行线（人工画的墙）与正在画的那条
+  const fenceLine = (a, b, color, dash) => {
+    const [ax, ay] = worldToScreen(a[0], a[1]); const [bx, by] = worldToScreen(b[0], b[1])
+    ctx.strokeStyle = color; ctx.lineWidth = 5; ctx.setLineDash(dash)
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke(); ctx.setLineDash([])
+    return [(ax + bx) / 2, (ay + by) / 2]
+  }
+  for (const f of props.explore?.fences || []) {
+    const [mx, my] = fenceLine(f.a, f.b, '#e879f9', [])
+    ctx.font = 'bold 12px sans-serif'; ctx.fillStyle = '#fff'; ctx.strokeStyle = '#701a75'; ctx.lineWidth = 3
+    ctx.strokeText(String(f.id), mx + 6, my - 6); ctx.fillText(String(f.id), mx + 6, my - 6)
+  }
+  if (fenceDrag) fenceLine(fenceDrag.a, fenceDrag.b, '#f0abfc', [8, 6])
+
   // 比例尺
   const barM = niceStep(100)
   const barPx = barM * view.scale
@@ -328,16 +350,27 @@ function onPointerDown(e) {
   canvasEl.value.setPointerCapture(e.pointerId)
   pointers.set(e.pointerId, [e.clientX, e.clientY])
   if (pointers.size === 2) {
+    fenceDrag = null            // 第二根手指落下：这次是缩放，不是画线
     const [a, b] = [...pointers.values()]
     pinchDist = Math.hypot(a[0] - b[0], a[1] - b[1])
+  } else if (props.fenceMode) {
+    const r = canvasEl.value.getBoundingClientRect()
+    const w = screenToWorld(e.clientX - r.left, e.clientY - r.top)
+    fenceDrag = { a: w, b: w, sx: e.clientX, sy: e.clientY, moved: false }
   }
+  needDraw = true
 }
 
 function onPointerMove(e) {
   const prev = pointers.get(e.pointerId)
   if (!prev) return
   pointers.set(e.pointerId, [e.clientX, e.clientY])
-  if (pointers.size === 1) {
+  if (pointers.size === 1 && fenceDrag) {
+    const r = canvasEl.value.getBoundingClientRect()
+    fenceDrag.b = screenToWorld(e.clientX - r.left, e.clientY - r.top)
+    fenceDrag.moved = Math.hypot(e.clientX - fenceDrag.sx, e.clientY - fenceDrag.sy) > 10
+    needDraw = true
+  } else if (pointers.size === 1) {
     follow.value = false
     view.vx -= (e.clientX - prev[0]) / view.scale
     view.vy += (e.clientY - prev[1]) / view.scale
@@ -354,6 +387,12 @@ function onPointerMove(e) {
 function onPointerUp(e) {
   pointers.delete(e.pointerId)
   pinchDist = 0
+  if (fenceDrag && !pointers.size) {
+    const d = fenceDrag
+    fenceDrag = null
+    needDraw = true
+    if (d.moved && e.type !== 'pointercancel') emit('fence', { a: d.a, b: d.b })
+  }
 }
 
 function fitAll() {
@@ -406,7 +445,7 @@ onUnmounted(() => {
       <label><input v-model="follow" type="checkbox" /> 跟随机器人</label>
       <button @click="fitAll">全图</button>
     </div>
-    <div ref="wrapEl" class="canvas-wrap">
+    <div ref="wrapEl" class="canvas-wrap" :class="{ fence: fenceMode }">
       <canvas
         ref="canvasEl"
         @wheel="onWheel"
@@ -416,6 +455,7 @@ onUnmounted(() => {
         @pointercancel="onPointerUp"
       />
       <div v-if="conn === 'idle'" class="hint">开始录制后，这里会实时显示正在建的地图</div>
+      <div v-if="fenceMode" class="fence-tip">按下、拖到另一端松开 = 一条禁行线（当墙）；可连续画 · Esc 结束</div>
       <div class="legend">
         <div class="ramp" :style="{ background: legendGradient }" />
         <div class="ticks num"><span>{{ Z_MIN }} m</span><span>高度</span><span>{{ Z_MAX }} m</span></div>
@@ -451,4 +491,10 @@ canvas:active { cursor: grabbing; }
 .legend { position: absolute; right: 12px; bottom: 12px; width: 160px; color: rgba(255, 255, 255, 0.8); font-size: 11px; pointer-events: none; }
 .ramp { height: 8px; border-radius: 4px; }
 .ticks { display: flex; justify-content: space-between; margin-top: 2px; }
+.canvas-wrap.fence { outline: 3px solid #c026d3; }
+.canvas-wrap.fence canvas { cursor: crosshair; }
+.fence-tip {
+  position: absolute; left: 50%; top: 10px; transform: translateX(-50%); pointer-events: none; max-width: calc(100% - 20px);
+  background: rgba(192, 38, 211, 0.92); color: #fff; font-size: 13px; padding: 4px 12px; border-radius: 6px; text-align: center;
+}
 </style>

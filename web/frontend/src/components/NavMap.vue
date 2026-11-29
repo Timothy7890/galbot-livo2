@@ -2,6 +2,7 @@
 // 导航地图：成熟地图的 2D 栅格（运行中为实时更新的栅格）+ 建图轨迹 + 实时障碍点 + 机器人（车身圆 + 车头箭头）+ 目标与路线。
 // mode = 'goal'：点一下选目标；按住拖动再松开 = 同时指定到点后的车头朝向
 // mode = 'reloc'：在机器人实际位置按下，朝车头方向拖动后松开
+// mode = 'fence'：按下、拖到另一端松开 = 画一条禁行线（当墙），emit('fence', { a, b })；可以连续画
 // 其余时候单指拖动平移；任何时候滚轮 / 双指都可缩放和平移
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 
@@ -11,8 +12,9 @@ const props = defineProps({
   state: { type: Object, default: null },     // navigator 推送的状态（pose / path / target / scan / loc ...）
   traj: { type: Array, default: () => [] },   // 建图轨迹 [[x, y], ...]
   mode: { type: String, default: '' },
+  fences: { type: Array, default: () => [] },  // 禁行线 [{ id, a: [x, y], b: [x, y] }]
 })
-const emit = defineEmits(['pick'])
+const emit = defineEmits(['pick', 'fence'])
 
 const canvasEl = ref(null)
 const wrapEl = ref(null)
@@ -33,7 +35,7 @@ watch(() => props.gridUrl, url => {
   im.onload = () => { img = im; needDraw = true; if (!fitted) fitAll() }
   im.src = url
 }, { immediate: true })
-watch(() => [props.grid, props.state, props.traj, props.mode, follow.value], () => (needDraw = true))
+watch(() => [props.grid, props.state, props.traj, props.mode, props.fences, follow.value], () => (needDraw = true))
 watch(follow, v => { if (v) userMoved = true })
 watch(() => props.mode, () => { drag = null })
 
@@ -98,6 +100,14 @@ function draw() {
   }
   polyline(ctx, props.traj, 'rgba(147,170,255,0.55)', 2, [6, 5])
 
+  // 禁行线：人工画的墙
+  for (const f of props.fences || []) {
+    polyline(ctx, [f.a, f.b], '#e879f9', 5)
+    const [mx, my] = w2s((f.a[0] + f.b[0]) / 2, (f.a[1] + f.b[1]) / 2)
+    ctx.font = 'bold 12px sans-serif'; ctx.fillStyle = '#fff'; ctx.strokeStyle = '#701a75'; ctx.lineWidth = 3
+    ctx.strokeText(String(f.id), mx + 6, my - 6); ctx.fillText(String(f.id), mx + 6, my - 6)
+  }
+
   // 实时障碍点：机器人此刻看到的东西。和红色栅格对得上 = 定位是对的
   const scan = decodeScan(st.scan || '')
   if (scan.length) {
@@ -117,6 +127,10 @@ function draw() {
   const pend = st.pending
   if (pend) polyline(ctx, pend.path, '#22c55e', 3, [10, 7])
   else if (st.enabled) polyline(ctx, st.path, '#22c55e', 3)
+  // 路线上的门（窄口）：橙色粗线 = 门前预备点 → 门后预备点，机器人在这一段对正后直线穿过
+  for (const [e, x2] of (pend ? pend.doors : st.enabled ? st.doors : null) || []) {
+    polyline(ctx, [e, x2], 'rgba(245,158,11,0.75)', 7)
+  }
   if (pend || st.enabled) {
     const t = pend ? pend.target : st.target
     if (t) {
@@ -134,7 +148,9 @@ function draw() {
     ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke()
     arrow(ctx, pose[0], pose[1], pose[2], '#ffffff', Math.max(0.8, Math.min(1.3, r / 14)))
   }
-  if (drag) {
+  if (drag && props.mode === 'fence') {
+    if (drag.end) polyline(ctx, [[drag.x, drag.y], drag.end], '#f0abfc', 5, [8, 6])
+  } else if (drag) {
     const color = props.mode === 'goal' ? '#22c55e' : '#a78bfa'
     if (drag.yaw != null) arrow(ctx, drag.x, drag.y, drag.yaw, color, 1.4, '#fff')
     else {
@@ -222,7 +238,7 @@ function onDown(e) {
   if (pointers.size === 2) {
     drag = null             // 第二根手指落下：这次是缩放 / 平移，不是点选
     pinch = pinchInfo()
-  } else if (props.mode === 'goal' || props.mode === 'reloc') {
+  } else if (props.mode === 'goal' || props.mode === 'reloc' || props.mode === 'fence') {
     const [sx, sy] = local(e)
     const [x, y] = s2w(sx, sy)
     drag = { x, y, sx, sy, yaw: null }
@@ -244,6 +260,7 @@ function onMove(e) {
   } else if (drag) {
     const [sx, sy] = local(e)
     drag.yaw = Math.hypot(sx - drag.sx, sy - drag.sy) > DRAG_PX ? Math.atan2(-(sy - drag.sy), sx - drag.sx) : null
+    drag.end = s2w(sx, sy)
   } else {
     follow.value = false
     userMoved = true
@@ -262,7 +279,9 @@ function onUp(e) {
   const d = drag
   drag = null
   if (e.type === 'pointercancel') return
-  if (props.mode === 'reloc') {
+  if (props.mode === 'fence') {
+    if (d.end && d.yaw != null) emit('fence', { a: [d.x, d.y], b: d.end })
+  } else if (props.mode === 'reloc') {
     if (d.yaw == null) return       // 没拖出朝向：不算（手动定位必须给车头方向）
     emit('pick', { x: d.x, y: d.y, yaw: d.yaw })
   } else if (props.mode === 'goal') {
@@ -295,12 +314,15 @@ defineExpose({ fitAll })
       <div v-if="!gridUrl" class="hint">选一张导航地图</div>
       <div v-if="mode === 'goal'" class="tip goal">点一下白色区域选目标（先出路线，确认后才走）；按住拖动可指定到点后的车头朝向 · Esc 取消</div>
       <div v-if="mode === 'reloc'" class="tip reloc">在机器人实际所在处按下，朝车头方向拖动后松开 · Esc 取消</div>
+      <div v-if="mode === 'fence'" class="tip fence">按下、拖到另一端松开 = 一条禁行线（当墙）；可连续画 · Esc 结束</div>
       <div class="legend">
         <span><i class="sw" style="background:rgba(255,255,255,0.55)" />可通行</span>
         <span><i class="sw" style="background:#ff5050" />障碍</span>
         <span><i class="sw" style="background:#22d3ee" />实时障碍点</span>
         <span><i class="sw" style="background:#60a5fa" />机器人</span>
         <span><i class="sw" style="background:#22c55e" />目标与路线</span>
+        <span><i class="sw" style="background:#f59e0b" />穿门段</span>
+        <span><i class="sw" style="background:#e879f9" />禁行线</span>
         <span><i class="sw dash" />建图轨迹</span>
       </div>
     </div>
@@ -317,7 +339,8 @@ button { border: 1px solid var(--line); background: transparent; color: var(--te
 .canvas-wrap { position: relative; flex: 1; min-height: 320px; border-radius: 8px; overflow: hidden; background: var(--map-bg); }
 .canvas-wrap.goal { outline: 3px solid #16a34a; }
 .canvas-wrap.reloc { outline: 3px solid #7c3aed; }
-.canvas-wrap.goal canvas, .canvas-wrap.reloc canvas { cursor: crosshair; }
+.canvas-wrap.fence { outline: 3px solid #c026d3; }
+.canvas-wrap.goal canvas, .canvas-wrap.reloc canvas, .canvas-wrap.fence canvas { cursor: crosshair; }
 canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .hint { position: absolute; inset: 0; display: grid; place-items: center; color: rgba(255, 255, 255, 0.5); pointer-events: none; }
 .tip {
@@ -326,6 +349,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
 }
 .tip.goal { background: rgba(22, 163, 74, 0.92); }
 .tip.reloc { background: rgba(124, 58, 237, 0.92); }
+.tip.fence { background: rgba(192, 38, 211, 0.92); }
 .legend {
   position: absolute; right: 10px; bottom: 10px; display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end;
   max-width: calc(100% - 210px); pointer-events: none;

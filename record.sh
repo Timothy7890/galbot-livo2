@@ -16,7 +16,7 @@
 #    map.pcd         FAST-LIVO2 彩色地图（降采样）   map_raw.pcd  未降采样
 #    explore.json  explore_grid.png  2D 栅格与自主建图的过程记录
 #    trajectory.csv  FAST-LIVO2 位姿（IMU 系，10 Hz 以上）   lidar_poses.txt  FAST-LIVO2 原始输出
-#    config/         本次录制开始时由 gen_config.py 从 SDK 现读的标定（FAST-LIVO2 用的就是这份）、
+#    config/         本次录制开始时从 SDK 现读的标定（sdk_bridge.py 调 gen_config.generate）（FAST-LIVO2 用的就是这份）、
 #                    sensors_all.json（6 路相机内外参与关节角）、FAST-LIVO2 参数
 #    logs/  info.txt（joints_moved=yes 表示录制中躯干 / 头部动过，之后的相机外参与 config/ 不符）
 # ============================================================================
@@ -75,6 +75,7 @@ launch() {
 }
 
 pid_of() { [[ -f $PID_FILE ]] && awk -v n="$1" '$1 == n {print $2}' "$PID_FILE"; }
+master_up() { timeout 1 bash -c '</dev/tcp/127.0.0.1/11311' 2> /dev/null; }
 
 # 向进程组发 SIGINT，最多等待 $2 秒，超时则 SIGKILL
 stop_proc() {
@@ -96,7 +97,7 @@ ROS_TOOL="python3 $PROJECT_DIR/scripts/ros_tool.py"
 ros_running() { timeout 1 bash -c '</dev/tcp/127.0.0.1/11311' 2> /dev/null; }
 
 # 启动进度：网页（7010）轮询 status 显示到第几步；各步耗时记在 logs/start_timing.log
-START_STEPS=6
+START_STEPS=5
 STEP_T0=0
 STEP_NAME=""
 step() {
@@ -209,26 +210,36 @@ cmd_start() {
     }
 
     # 相机在躯干上、雷达在底盘上，躯干升降后外参会变：每次录制都从 SDK 现读标定，FAST-LIVO2 用这一份。
-    # roscore 与读标定互不依赖，同时进行
-    step 1 "读取标定、启动 ROS"
+    # 标定由 SDK 桥接自己顺手读出来（~calib_out，连 sensors_all.json 一起写），不另起 gen_config.py：
+    # SDK 初始化一次要好几秒，原来读标定、桥接各初始化一遍
+    step 1 "启动 ROS"
     launch roscore roscore
-    "$SDK_ENV" python3 "$PKG_DIR/scripts/gen_config.py" --camera "$main_cam" --out "$CONF" \
-        > "$SESSION/logs/gen_config.log" 2>&1 || fail "生成标定失败（gen_config.py，见 logs/gen_config.log）"
-    grep -E "离地|已写入" "$SESSION/logs/gen_config.log" | sed 's/^/  /'
+    local i
+    for ((i = 0; i < 150; i++)); do master_up && break; sleep 0.1; done
+    master_up || fail "roscore 未启动"
+
+    step 2 "启动传感器桥接、读取标定（Galbot SDK）"
+    launch bridge "$SDK_ENV" rosrun galbot_livo2 sdk_bridge.py "_main_camera:=$main_cam" "_calib_out:=$CONF"
+    for ((i = 0; i < 300; i++)); do
+        [[ -e $CONF/.calib_ok ]] && break
+        [[ -e $CONF/.calib_fail ]] && fail "生成标定失败：$(cat "$CONF/.calib_fail")"
+        kill -0 "$(pid_of bridge)" 2>/dev/null || fail "SDK 桥接退出了（见 logs/bridge.log）"
+        sleep 0.1
+    done
+    [[ -e $CONF/.calib_ok ]] || fail "30 s 内没读到标定（Galbot SDK 未就绪？见 logs/bridge.log）"
+    rm -f "$CONF/.calib_ok"
+    grep -a "标定已写入" "$SESSION/logs/bridge.log" | sed "s/^.*标定已写入/  标定已写入/"
     $ROS_TOOL load "$CONF/fast_livo2_g1.yaml" "$CONF/g1_calib.yaml" "$CONF/camera_g1.yaml:/laserMapping" \
-        > "$SESSION/logs/params.log" 2>&1 || fail "roscore 未启动或加载参数失败（见 logs/params.log）"
+        > "$SESSION/logs/params.log" 2>&1 || fail "加载参数失败（见 logs/params.log）"
 
-    step 2 "启动传感器桥接（Galbot SDK）"
-    launch bridge "$SDK_ENV" rosrun galbot_livo2 sdk_bridge.py
-    step 3 "等待雷达、IMU、相机数据"
-    local miss
-    miss=$($ROS_TOOL wait 30 /livox/lidar /livox/imu /galbot/camera/image) || fail "传感器没有数据：${miss:-超时}"
-
-    step 4 "启动 FAST-LIVO2 实时建图"
+    # 标定写完时桥接已经在发数据：FAST-LIVO2 直接启动，传感器话题和它的里程计一起等（原来分两次等，每次光启动等待工具就要 2 s）
+    step 3 "启动 FAST-LIVO2、等待传感器数据与里程计"
     launch fastlivo rosrun fast_livo fastlivo_mapping __name:=laserMapping
-    miss=$($ROS_TOOL wait 30 /aft_mapped_to_init) || fail "FAST-LIVO2 未输出里程计 /aft_mapped_to_init"
+    local miss
+    miss=$($ROS_TOOL wait 30 /livox/lidar /livox/imu /galbot/camera/image /aft_mapped_to_init) \
+        || fail "没有数据：${miss:-超时}（前三个是传感器，/aft_mapped_to_init 是 FAST-LIVO2 的里程计）"
 
-    step 5 "开始录包、轨迹与实时地图"
+    step 4 "开始录包、轨迹与实时地图"
     launch live nice -n 10 python3 "$PROJECT_DIR/scripts/live_map.py"
 
     log "启动轨迹记录"
@@ -240,7 +251,7 @@ cmd_start() {
     launch rosbag rosbag record -O "$SESSION/raw.bag" "${topics[@]}"
 
     # 自主建图程序随录制启动：平时只建 2D 栅格，进入自主建图后才控制底盘
-    step 6 "启动自主建图程序$($explore && echo "（立即进入）")"
+    step 5 "启动自主建图程序$($explore && echo "（立即进入）")"
     launch explorer python3 "$PROJECT_DIR/scripts/explorer.py" "_session:=$SESSION" "_auto_start:=$explore"
 
     step 0 ""

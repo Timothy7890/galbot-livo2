@@ -22,6 +22,11 @@
     POST /api/nav/plan {"x","y"[,"yaw"]}（只规划，路线给人看）→ go（确认出发）| goto（规划并立即出发，网页不用）|
               cancel | reloc {"mode", "x","y","yaw"} | confirm | speed {"v"} | heartbeat
                               转发给 navigator（7014）
+禁行线（人工在地图上画的"墙"，规划时当障碍，用来圈定范围）：
+    POST /api/explore/fence {"a": [x, y], "b": [x, y]} | fence/delete {"id"} | fence/clear   录制中：转发给 explorer（7013）
+    GET  /api/nav/fences?session=<录制>      某张导航地图上的禁行线（<录制>/nav/fences.json）
+    POST /api/nav/fence {"a", "b"[, "session"]} | fence/delete {"id"[, "session"]} | fence/clear {["session"]}
+                              导航运行中：转发给 navigator（7014）；没运行：按 session 直接改那张地图的 fences.json
 状态里的 stale：本服务启动后 server.py / webcommon.py 又被更新而没重启，页面据此提示。
 """
 import json
@@ -158,6 +163,13 @@ def nav_payload():
            "recording": recording_now()}
     if nav_busy.locked() and nav_op["op"] == "stopping":
         out["status"] = "stopping"
+    try:
+        with urllib.request.urlopen(NAV_URL + "state", timeout=1) as r:
+            ns = json.loads(r.read())
+        if isinstance(ns.get("pose"), list) and len(ns["pose"]) >= 3:
+            out["pose"] = [float(ns["pose"][0]), float(ns["pose"][1]), float(ns["pose"][2])]
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        pass
     return out
 
 
@@ -167,6 +179,128 @@ def recording_now():
         return parse_kv((PROJECT_DIR / "run/state").read_text()).get("status", "idle") != "idle"
     except OSError:
         return False
+
+
+def fence_file(name):
+    return DATA_ROOT / name / "nav" / "fences.json"
+
+
+def fences_read(name):
+    try:
+        return [{"id": int(d["id"]), "a": [float(v) for v in d["a"][:2]], "b": [float(v) for v in d["b"][:2]]}
+                for d in json.loads(fence_file(name).read_text())["fences"]]
+    except (OSError, TypeError, ValueError, KeyError):
+        return []
+
+
+def waypoint_file(name):
+    return DATA_ROOT / name / "nav" / "waypoints.json"
+
+
+def waypoints_read(name):
+    try:
+        data = json.loads(waypoint_file(name).read_text())
+        items = data.get("waypoints", data) if isinstance(data, (dict, list)) else []
+        out = []
+        for d in items:
+            if not isinstance(d, dict):
+                continue
+            name_v = str(d.get("name", "")).strip()
+            if not name_v:
+                continue
+            x, y = float(d["x"]), float(d["y"])
+            yaw = d.get("yaw")
+            out.append({"name": name_v[:64], "x": round(x, 3), "y": round(y, 3),
+                        "yaw": None if yaw is None else round(float(yaw), 6)})
+        return out
+    except (OSError, TypeError, ValueError, KeyError, json.JSONDecodeError):
+        return []
+
+
+def waypoint_session_ok(name):
+    return bool(SESSION_NAME.match(name) and (DATA_ROOT / name / "nav" / "meta.json").exists())
+
+
+def waypoints_write(name, items):
+    f = waypoint_file(name)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"version": 1, "waypoints": items}, ensure_ascii=False, indent=2))
+    os.replace(tmp, f)
+
+
+def waypoint_save(body):
+    name = str(body.get("session", ""))
+    if not waypoint_session_ok(name):
+        return False, "没有这张导航地图", None
+    label = str(body.get("name", "")).strip()
+    if not label or len(label) > 64:
+        return False, "导航点名称不能为空且不能超过 64 个字符", None
+    try:
+        x, y = float(body["x"]), float(body["y"])
+        yaw = body.get("yaw")
+        yaw = None if yaw is None or yaw == "" else float(yaw)
+        if not all(map(lambda v: v == v and abs(v) != float("inf"), (x, y) + (() if yaw is None else (yaw,)))):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        return False, "导航点坐标或朝向无效", None
+    items = waypoints_read(name)
+    item = {"name": label, "x": round(x, 3), "y": round(y, 3),
+            "yaw": None if yaw is None else round(yaw, 6)}
+    items = [d for d in items if d["name"] != label]
+    items.append(item)
+    items.sort(key=lambda d: d["name"].casefold())
+    try:
+        waypoints_write(name, items)
+    except OSError as e:
+        return False, f"保存导航点失败：{e}", None
+    return True, f"已保存导航点“{label}”", item
+
+
+def waypoint_delete(body):
+    name = str(body.get("session", ""))
+    if not waypoint_session_ok(name):
+        return False, "没有这张导航地图"
+    label = str(body.get("name", "")).strip()
+    items = waypoints_read(name)
+    new_items = [d for d in items if d["name"] != label]
+    if len(new_items) == len(items):
+        return False, "没有这个导航点"
+    try:
+        waypoints_write(name, new_items)
+    except OSError as e:
+        return False, f"删除导航点失败：{e}"
+    return True, f"已删除导航点“{label}”"
+
+
+def fences_edit(name, op, body):
+    """导航没运行时直接改某张地图的禁行线。op：fence / fence/delete / fence/clear。返回 (ok, msg)。"""
+    if not SESSION_NAME.match(name) or not (DATA_ROOT / name / "nav" / "meta.json").exists():
+        return False, "没有这张导航地图"
+    fs = fences_read(name)
+    try:
+        if op == "fence":
+            a, b = [round(float(v), 3) for v in body["a"][:2]], [round(float(v), 3) for v in body["b"][:2]]
+            length = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+            if not length == length or length < 0.2:
+                return False, "线太短（不到 0.2 m），没有添加"
+            fid = max([f["id"] for f in fs], default=0) + 1
+            fs.append({"id": fid, "a": a, "b": b})
+            msg = f"已添加禁行线 {fid}（长 {length:.1f} m）"
+        elif op == "fence/delete":
+            n = len(fs)
+            fs = [f for f in fs if f["id"] != int(body["id"])]
+            if len(fs) == n:
+                return False, "没有这条禁行线"
+            msg = f"已删除禁行线 {int(body['id'])}"
+        else:
+            msg, fs = f"已清空 {len(fs)} 条禁行线", []
+    except (KeyError, TypeError, ValueError, IndexError) as e:
+        return False, f"参数错误：{e}"
+    tmp = fence_file(name).with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"fences": fs}))
+    os.replace(tmp, fence_file(name))
+    return True, msg
 
 
 def nav_traj(name, max_pts=800):
@@ -263,6 +397,29 @@ class Handler(BaseHandler):
             self.send(200, nav_payload())
         elif path == "/api/nav/stream":
             self.proxy_sse(NAV_URL + "stream", "导航未运行")
+        elif path == "/api/nav/pose":
+            try:
+                with urllib.request.urlopen(NAV_URL + "state", timeout=3) as r:
+                    raw = json.loads(r.read())
+                pose = raw.get("pose")
+                if not isinstance(pose, list) or len(pose) < 3:
+                    return self.send(503, {"ok": False, "msg": "当前没有有效机器人位姿"})
+                self.send(200, {"ok": True, "pose": [float(pose[0]), float(pose[1]), float(pose[2])],
+                                "state": raw.get("state"), "loc": raw.get("loc")})
+            except (OSError, ValueError, TypeError, KeyError, IndexError) as e:
+                self.send(503, {"ok": False, "msg": f"导航位姿不可用：{e}"})
+        elif path == "/api/nav/waypoints":
+            q = dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
+            name = q.get("session", "")
+            if not waypoint_session_ok(name):
+                return self.send(404, {"error": "没有这张地图"})
+            self.send(200, waypoints_read(name))
+        elif path == "/api/nav/fences":
+            q = dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
+            name = q.get("session", "")
+            if not SESSION_NAME.match(name):
+                return self.send(404, {"error": "没有这张地图"})
+            self.send(200, fences_read(name))
         elif path == "/api/nav/traj":
             q = dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
             name = q.get("session", "")
@@ -317,6 +474,21 @@ class Handler(BaseHandler):
                 self.send(e.code, e.read())
             except OSError:
                 self.send(503, {"ok": False, "msg": "未在录制"})
+        elif self.path in ("/api/explore/fence", "/api/explore/fence/delete", "/api/explore/fence/clear"):
+            self.proxy_post(EXPLORE_URL + self.path.split("/", 3)[3], self.body_json(), "未在录制")
+        elif self.path == "/api/nav/waypoints":
+            ok, msg, item = waypoint_save(self.body_json())
+            self.send(200 if ok else 409, {"ok": ok, "msg": msg, "waypoint": item})
+        elif self.path == "/api/nav/waypoints/delete":
+            ok, msg = waypoint_delete(self.body_json())
+            self.send(200 if ok else 409, {"ok": ok, "msg": msg})
+        elif self.path in ("/api/nav/fence", "/api/nav/fence/delete", "/api/nav/fence/clear"):
+            b, op = self.body_json(), self.path.split("/", 3)[3]
+            if nav_status().get("status", "idle") != "idle":
+                self.proxy_post(NAV_URL + op, b, "导航未就绪，稍后再试")
+            else:
+                ok, msg = fences_edit(str(b.get("session", "")), op, b)
+                self.send(200 if ok else 409, {"ok": ok, "msg": msg})
         elif self.path in ("/api/estop", "/api/estop/release"):
             try:
                 r = teleop_post("stop" if self.path == "/api/estop" else "release")

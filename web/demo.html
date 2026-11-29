@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>示范录制 · Galbot G1</title>
+<style>
+  :root { --bg:#0e1013; --panel:#171a1f; --line:#2a2f37; --text:#e6e8eb; --muted:#8b93a1; --go:#16a34a; --warn:#d97706; --stop:#dc2626; --accent:#3b82f6; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  input[type=text] { background:#0e1013; border:1px solid var(--line); color:var(--text); padding:7px 10px; border-radius:6px; width:240px; font-size:14px; }
+  button { background:#232830; color:var(--text); border:1px solid var(--line); padding:7px 14px; border-radius:6px; font-size:14px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.go { background:var(--go); border-color:var(--go); color:#fff; }
+  button.stop { background:var(--stop); border-color:var(--stop); color:#fff; }
+  button.estop { background:var(--stop); border-color:var(--stop); color:#fff; font-weight:700; margin-left:auto; }
+  .state { color:var(--muted); }
+  .state b { color:var(--text); }
+  .rec { color:var(--stop); font-weight:700; }
+  main { display:grid; grid-template-columns: minmax(0,1.15fr) minmax(0,1fr); gap:12px; padding:12px 16px; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .card h2 { font-size:13px; margin:0 0 8px; color:var(--muted); font-weight:600; display:flex; justify-content:space-between; gap:8px; }
+  .cams { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .cam { position:relative; background:#000; border-radius:4px; overflow:hidden; aspect-ratio:4/3; }
+  .cam img { width:100%; height:100%; object-fit:contain; display:block; }
+  .cam span { position:absolute; left:6px; top:4px; font-size:12px; background:rgba(0,0,0,.55); padding:1px 6px; border-radius:3px; }
+  canvas { width:100%; display:block; border-radius:4px; background:#0e1013; }
+  #scan { aspect-ratio:1/1; }
+  #us { height:220px; }
+  .pad { display:grid; grid-template-columns:repeat(3, 84px); gap:6px; justify-content:center; margin:6px 0 10px; }
+  .key { height:54px; padding:0; }
+  .key small { display:block; color:var(--muted); font-size:11px; }
+  .key.on { background:var(--go); border-color:var(--go); color:#fff; }
+  .key.on small { color:#fff; }
+  .row { display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin:6px 0; }
+  .row label { display:flex; gap:8px; align-items:center; }
+  input[type=range] { width:150px; }
+  .num { font-variant-numeric: tabular-nums; }
+  .limit { min-height:22px; padding:4px 8px; border-radius:4px; background:#0e1013; border:1px solid var(--line); }
+  .limit.hit { border-color:var(--warn); color:#fbbf24; }
+  .limit.block { border-color:var(--stop); color:#fca5a5; }
+  .shadow { color:#fbbf24; font-weight:600; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  td, th { padding:3px 6px; border-bottom:1px solid var(--line); text-align:left; }
+  th { color:var(--muted); font-weight:500; }
+  .legend { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:12px; margin-top:6px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
+  .hint { color:var(--muted); font-size:12px; }
+  .banner { background:#451a03; border:1px solid var(--warn); color:#fde68a; padding:6px 10px; border-radius:6px; display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>示范录制</h1>
+  <input id="name" type="text" placeholder="名称，如：会议室门 正向" maxlength="60">
+  <label title="同时启动录制：有 raw.bag（原始点云、6 路相机）和 FAST-LIVO2 位姿"><input id="withRec" type="checkbox" checked> 同时录制</label>
+  <button id="startBtn" class="go">开始示范</button>
+  <button id="stopBtn" class="stop" disabled>结束示范</button>
+  <button id="markBtn" disabled title="快捷键 M">打标记 (M)</button>
+  <span class="state" id="state">空闲</span>
+  <button id="estopBtn" class="estop">急停 (空格)</button>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <h2><span>相机</span><span><label><input id="headCams" type="checkbox"> 头部相机</label></span></h2>
+      <div class="cams" id="cams"></div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2><span>超声波读数（最近 40 s）</span><span class="hint">红线 0.30 m = 避障停车线</span></h2>
+      <canvas id="us"></canvas>
+      <div class="legend" id="usLegend"></div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>历史示范</h2>
+      <table id="hist"><tr><th>名称</th><th>开始</th><th>时长</th><th>行数</th><th>目录</th></tr></table>
+    </div>
+  </section>
+  <section>
+    <div class="card">
+      <h2><span>雷达俯视图（车头朝上，红点 = 避障用的障碍点）</span><span class="hint" id="scanAge"></span></h2>
+      <canvas id="scan"></canvas>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h2>遥控（键盘 W A S D Q E，或按住按钮）</h2>
+      <div class="banner" id="shadowBanner">避障只记录、不干预：机器人不会自己停，完全靠你看着开。空格 = 急停。</div>
+      <div class="pad" id="pad"></div>
+      <div class="row">
+        <label>线速度 <b class="num" id="vLabel"></b><input id="v" type="range" min="0.05" max="0.5" step="0.05" value="0.15"></label>
+        <label>角速度 <b class="num" id="wLabel"></b><input id="w" type="range" min="0.1" max="1.0" step="0.1" value="0.4"></label>
+      </div>
+      <div class="row">
+        <label><input id="safe" type="checkbox" checked> 避障干预（关掉 = 只记录它"本来会怎么限"，不拦）</label>
+      </div>
+      <div class="limit" id="limit">—</div>
+      <table style="margin-top:8px">
+        <tr><td>网页指令</td><td class="num" id="tCmd">—</td></tr>
+        <tr><td>实际下发</td><td class="num" id="tApp">—</td></tr>
+        <tr><td>里程计速度</td><td class="num" id="tOdom">—</td></tr>
+        <tr><td>避障判断</td><td class="num" id="tLim">—</td></tr>
+      </table>
+      <p class="hint">松开按键即停；页面失去焦点、断网 0.5 s 后底盘自动停车。示范时建议线速度 0.10–0.20 m/s。</p>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id)
+const DIRS = { w:[1,0,0], s:[-1,0,0], a:[0,1,0], d:[0,-1,0], q:[0,0,1], e:[0,0,-1] }
+const PAD = [[['q','⟲ 左转'],['w','▲ 前进'],['e','右转 ⟳']], [['a','◀ 左移'],null,['d','右移 ▶']], [null,['s','▼ 后退'],null]]
+const US_NAMES = ['FRONT_LEFT','FRONT_RIGHT','LEFT_LEFT','LEFT_RIGHT','BACK_LEFT','BACK_RIGHT','RIGHT_LEFT','RIGHT_RIGHT']
+const US_COLORS = ['#60a5fa','#2563eb','#34d399','#059669','#c084fc','#7c3aed','#fbbf24','#ea580c']
+const US_POS = { FRONT_LEFT:['front',0.5], FRONT_RIGHT:['front',-0.5], LEFT_LEFT:['left',-0.5], LEFT_RIGHT:['left',0.5],
+                 BACK_LEFT:['back',-0.5], BACK_RIGHT:['back',0.5], RIGHT_LEFT:['right',0.5], RIGHT_RIGHT:['right',-0.5] }
+const CAMS = [['left_front','左前'],['right_front','右前'],['left_rear','左后'],['right_rear','右后']]
+const HEAD = [['head_left','头部左'],['head_right','头部右']]
+const held = new Set()
+let scan = null, status = {}, demo = { state:'idle' }, estop = false, usLabel = {}
+const usHist = []           // [t, {name: d}]
+const fmt = v => v == null ? '—' : Number(v).toFixed(2)
+
+async function post(path, body) {
+  const r = await fetch(path, { method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify(body || {}) })
+  return r.json()
+}
+
+// ------------------------------------------------------------ 遥控
+function command() {
+  let vx = 0, vy = 0, wz = 0
+  for (const k of held) { vx += DIRS[k][0]; vy += DIRS[k][1]; wz += DIRS[k][2] }
+  return [vx * +$('v').value, vy * +$('v').value, wz * +$('w').value]
+}
+let wasMoving = false
+async function cmdLoop() {
+  const [vx, vy, wz] = command()
+  const moving = vx || vy || wz
+  if (moving || wasMoving) {       // 松手后补发一次 0，立即开始减速
+    try {
+      const r = await post('api/cmd', { vx, vy, wz, safe: $('safe').checked })
+      if (r && r.ok === false && r.msg) $('limit').textContent = r.msg
+    } catch { /* 断线：7011 自己会停 */ }
+  }
+  wasMoving = !!moving
+  $('tCmd').textContent = `vx ${fmt(vx)} · vy ${fmt(vy)} m/s · wz ${fmt(wz)} rad/s`
+  setTimeout(cmdLoop, 100)
+}
+function setKey(k, on) {
+  if (!DIRS[k]) return
+  on ? held.add(k) : held.delete(k)
+  document.querySelectorAll('.key').forEach(b => b.classList.toggle('on', held.has(b.dataset.k)))
+}
+function buildPad() {
+  for (const row of PAD) for (const b of row) {
+    if (!b) { $('pad').appendChild(document.createElement('span')); continue }
+    const el = document.createElement('button')
+    el.className = 'key'; el.dataset.k = b[0]
+    el.innerHTML = `${b[1]}<small>${b[0].toUpperCase()}</small>`
+    el.addEventListener('pointerdown', e => { e.preventDefault(); setKey(b[0], true) })
+    for (const ev of ['pointerup','pointerleave','pointercancel']) el.addEventListener(ev, () => setKey(b[0], false))
+    $('pad').appendChild(el)
+  }
+}
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type === 'text') return
+  const k = e.key.toLowerCase()
+  if (k === ' ') { e.preventDefault(); toggleEstop(true); return }
+  if (k === 'm') { mark(); return }
+  if (DIRS[k] && !e.repeat) setKey(k, true)
+})
+window.addEventListener('keyup', e => setKey(e.key.toLowerCase(), false))
+window.addEventListener('blur', () => { held.clear(); setKey('w', false) })
+document.addEventListener('visibilitychange', () => { if (document.hidden) { held.clear(); setKey('w', false) } })
+
+async function toggleEstop(forceStop) {
+  held.clear(); setKey('w', false)
+  if (forceStop || !estop) await post('api/stop')
+  else await post('api/release')
+}
+$('estopBtn').addEventListener('click', () => toggleEstop(false))
+$('safe').addEventListener('change', e => {
+  if (!e.target.checked && !confirm('关掉避障干预后，机器人不会因为障碍自己停下，完全靠你看着开。\n确定只记录、不干预吗？')) e.target.checked = true
+  $('shadowBanner').style.display = e.target.checked ? 'none' : 'block'
+})
+for (const id of ['v','w']) $(id).addEventListener('input', sliders)
+function sliders() { $('vLabel').textContent = (+$('v').value).toFixed(2) + ' m/s'; $('wLabel').textContent = (+$('w').value).toFixed(1) + ' rad/s' }
+
+// ------------------------------------------------------------ 示范
+$('startBtn').addEventListener('click', async () => {
+  const r = await post('api/demo/start', { name: $('name').value, record: $('withRec').checked })
+  if (!r.ok) alert(r.msg)
+  pollDemo()
+})
+$('stopBtn').addEventListener('click', async () => {
+  held.clear(); setKey('w', false)
+  const r = await post('api/demo/stop')
+  if (!r.ok) alert(r.msg)
+  pollDemo()
+})
+$('markBtn').addEventListener('click', mark)
+async function mark() {
+  if (demo.state !== 'running') return
+  const text = prompt('标记内容（如：到门口了 / 这里蹭了一下）', '')
+  if (text !== null) post('api/demo/mark', { text: text || '标记' })
+}
+async function pollDemo() {
+  try {
+    demo = await (await fetch('api/demo')).json()
+    const st = { idle:'空闲', starting:'启动中', running:'示范中', stopping:'保存中' }[demo.state] || demo.state
+    let html = demo.state === 'running' ? `<span class="rec">● 示范中</span> <b>${demo.name}</b> · ${Math.round(demo.elapsed_s)} s · ${demo.rows} 行` : `<b>${st}</b>`
+    if (demo.msg) html += ` · ${demo.msg}`
+    if (demo.state === 'idle' && demo.record && demo.record !== 'idle') html += ` · 录制状态：${demo.record}`
+    $('state').innerHTML = html
+    $('startBtn').disabled = demo.state !== 'idle'
+    $('stopBtn').disabled = demo.state !== 'running'
+    $('markBtn').disabled = demo.state !== 'running'
+    $('name').disabled = $('withRec').disabled = demo.state !== 'idle'
+    const rows = (demo.history || []).map(h => `<tr><td>${h.name}</td><td>${h.start || ''}</td><td>${h.duration_s != null ? h.duration_s + ' s' : '进行中'}</td><td>${h.rows}</td><td class="hint">${h.dir}</td></tr>`).join('')
+    $('hist').innerHTML = '<tr><th>名称</th><th>开始</th><th>时长</th><th>行数</th><th>目录</th></tr>' + (rows || '<tr><td colspan="5" class="hint">还没有</td></tr>')
+  } catch { $('state').innerHTML = '<b>7015 服务无响应</b>' }
+}
+setInterval(pollDemo, 1000)
+
+// ------------------------------------------------------------ 相机
+function buildCams() {
+  const list = CAMS.concat($('headCams').checked ? HEAD : [])
+  $('cams').innerHTML = list.map(([k, label]) => `<div class="cam"><img data-cam="${k}" alt=""><span>${label}</span></div>`).join('')
+}
+$('headCams').addEventListener('change', buildCams)
+let camIdx = 0
+function camLoop() {
+  const imgs = [...document.querySelectorAll('.cam img')]
+  if (!imgs.length || document.hidden) return setTimeout(camLoop, 300)
+  const img = imgs[camIdx++ % imgs.length]
+  const next = new Image()
+  let done = false
+  const fin = () => { if (done) return; done = true; setTimeout(camLoop, 60) }
+  next.onload = () => { img.src = next.src; fin() }
+  next.onerror = fin
+  setTimeout(fin, 1500)
+  next.src = `api/camera/${img.dataset.cam}.jpg?t=${Date.now()}`
+}
+
+// ------------------------------------------------------------ 雷达俯视图 + 超声波
+function usColor(d) {
+  if (d == null) return 'rgba(150,150,150,0.30)'
+  if (d < 0.3) return 'rgba(220,38,38,0.75)'
+  if (d < 0.6) return 'rgba(217,119,6,0.65)'
+  return 'rgba(22,163,74,0.35)'
+}
+function fit(c) {
+  const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr) }
+  const ctx = c.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  return [ctx, W, H]
+}
+function drawScan() {
+  const [ctx, W, H] = fit($('scan'))
+  ctx.fillStyle = '#0e1013'; ctx.fillRect(0, 0, W, H)
+  const s = scan; if (!s) return
+  const RANGE = 2.0, k = Math.min(W, H) / 2 / RANGE
+  const P = (x, y) => [W / 2 - y * k, H / 2 - x * k]
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.font = '11px sans-serif'
+  for (let r = 0.5; r <= RANGE; r += 0.5) { ctx.beginPath(); ctx.arc(W / 2, H / 2, r * k, 0, Math.PI * 2); ctx.stroke(); ctx.fillText(r.toFixed(1) + ' m', W / 2 + 4, H / 2 - r * k - 2) }
+  const fp = s.footprint || { front:0.3, back:-0.3, left:0.3, right:-0.3 }
+  // 超声波扇形
+  for (const name of US_NAMES) {
+    const d = s.us ? s.us[name] : null, pos = US_POS[name], dir = (s.us_dir || {})[name] || 0
+    const a = dir * Math.PI / 180
+    let x, y
+    if (pos[0] === 'front') { x = fp.front; y = pos[1] * fp.left }
+    else if (pos[0] === 'back') { x = fp.back; y = pos[1] * fp.left }
+    else if (pos[0] === 'left') { x = pos[1] * fp.front; y = fp.left }
+    else { x = pos[1] * fp.front; y = fp.right }
+    const [px, py] = P(x, y), r = Math.min(d == null ? 0.25 : d, 1.0) * k      // 扇形最多画到 1 m，远了会盖住雷达点
+    const scr = -Math.PI / 2 - a      // 机器人系角度（x 前、逆时针为正）→ 画布角度
+    ctx.fillStyle = usColor(d)
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.arc(px, py, r, scr - 0.5, scr + 0.5); ctx.closePath(); ctx.fill()
+    ctx.fillStyle = '#fff'; ctx.font = '12px sans-serif'
+    const lx = px + Math.cos(scr) * 26 - 12, ly = py + Math.sin(scr) * 26 + 4
+    ctx.fillText(d == null ? '—' : d.toFixed(2), lx, ly)
+  }
+  // 避障的运动通道（车身两侧各外扩 5 cm）与停车距离
+  ctx.strokeStyle = 'rgba(96,165,250,0.35)'; ctx.setLineDash([4, 4])
+  let [ax, ay] = P(fp.front + 0.25, fp.left + 0.05), [bx, by] = P(fp.back - 0.25, fp.right - 0.05)
+  ctx.strokeRect(ax, ay, bx - ax, by - ay); ctx.setLineDash([])
+  // 障碍点
+  ctx.fillStyle = '#f87171'
+  for (const p of s.pts || []) { const [x, y] = P(p[0], p[1]); ctx.fillRect(x - 1.5, y - 1.5, 3, 3) }
+  // 车身
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2
+  ;[ax, ay] = P(fp.front, fp.left); [bx, by] = P(fp.back, fp.right)
+  ctx.strokeRect(ax, ay, bx - ax, by - ay); ctx.lineWidth = 1
+  ctx.setLineDash([3, 3]); ctx.strokeStyle = 'rgba(255,255,255,0.4)'
+  ctx.beginPath(); ctx.arc(W / 2, H / 2, (s.sweep_r || 0.3125) * k, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([])
+  ctx.fillStyle = '#fff'; const [tx, ty] = P(fp.front, 0)
+  ctx.beginPath(); ctx.moveTo(tx, ty - 9); ctx.lineTo(tx - 7, ty + 3); ctx.lineTo(tx + 7, ty + 3); ctx.closePath(); ctx.fill()
+  // 指令方向
+  const [vx, vy] = command()
+  if (vx || vy) { const n = Math.hypot(vx, vy), [ex, ey] = P(vx / n * 0.6, vy / n * 0.6); ctx.strokeStyle = '#22c55e'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(W / 2, H / 2); ctx.lineTo(ex, ey); ctx.stroke(); ctx.lineWidth = 1 }
+  // 最近的障碍点到车身边缘
+  let best = null
+  for (const p of s.pts || []) {
+    const dx = Math.max(fp.back - p[0], 0, p[0] - fp.front), dy = Math.max(fp.right - p[1], 0, p[1] - fp.left), d = Math.hypot(dx, dy)
+    if (best === null || d < best) best = d
+  }
+  $('scanAge').textContent = `障碍点 ${(s.pts || []).length} 个 · 离车身最近 ${best == null ? '—' : best.toFixed(2) + ' m'}`
+}
+function drawUs() {
+  const [ctx, W, H] = fit($('us'))
+  ctx.fillStyle = '#0e1013'; ctx.fillRect(0, 0, W, H)
+  const T = 40, YMAX = 1.5, now = Date.now() / 1000, L = 34, B = 16
+  const X = t => L + (W - L - 6) * (1 - (now - t) / T), Y = d => (H - B) * (1 - Math.min(d, YMAX) / YMAX) + 2
+  ctx.font = '11px sans-serif'
+  for (let d = 0; d <= YMAX; d += 0.3) { ctx.strokeStyle = 'rgba(255,255,255,0.07)'; ctx.beginPath(); ctx.moveTo(L, Y(d)); ctx.lineTo(W, Y(d)); ctx.stroke(); ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.fillText(d.toFixed(1), 4, Y(d) + 4) }
+  for (let s = 0; s <= T; s += 10) { ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.fillText('-' + s + 's', X(now - s) - 10, H - 3) }
+  ctx.strokeStyle = 'rgba(220,38,38,0.9)'; ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(L, Y(0.3)); ctx.lineTo(W, Y(0.3)); ctx.stroke(); ctx.setLineDash([])
+  US_NAMES.forEach((name, i) => {
+    ctx.strokeStyle = US_COLORS[i]; ctx.lineWidth = 1.6; ctx.beginPath()
+    let pen = false
+    for (const [t, us] of usHist) {
+      const d = us[name]
+      if (d == null) { pen = false; continue }
+      pen ? ctx.lineTo(X(t), Y(d)) : ctx.moveTo(X(t), Y(d)); pen = true
+    }
+    ctx.stroke(); ctx.lineWidth = 1
+  })
+  const last = usHist.length ? usHist[usHist.length - 1][1] : {}
+  $('usLegend').innerHTML = US_NAMES.map((n, i) => `<span><i style="background:${US_COLORS[i]}"></i>${usLabel[n] || n} <b class="num" style="color:${last[n] != null && last[n] < 0.3 ? '#f87171' : 'inherit'}">${last[n] == null ? '—' : last[n].toFixed(2)}</b></span>`).join('')
+}
+async function scanLoop() {
+  try {
+    scan = await (await fetch('api/scan')).json()
+    usLabel = scan.us_label || usLabel
+    const now = Date.now() / 1000
+    usHist.push([now, scan.us || {}])
+    while (usHist.length && now - usHist[0][0] > 41) usHist.shift()
+    const l = scan.limit || {}
+    const el = $('limit')
+    const txt = l.reason || (Object.keys(l).length ? '避障：不限' : '避障：还没有判断（没在动）')
+    el.innerHTML = (l.shadow ? '<span class="shadow">[只记录] 如果开着避障：</span>' : '') + txt
+    el.className = 'limit' + (l.lin_scale === 0 || l.rot_scale === 0 ? ' block' : (l.reason ? ' hit' : ''))
+    $('tLim').textContent = Object.keys(l).length ? `前进 ×${fmt(l.lin_scale)}${l.lin_src ? '（' + l.lin_src + '）' : ''} · 转向 ×${fmt(l.rot_scale)}${l.rot_src ? '（' + l.rot_src + '）' : ''} · 雷达 ${fmt(l.lidar_gap)} m · 超声 ${fmt(l.us_gap)} m` : '—'
+  } catch { /* 下次重试 */ }
+  drawScan(); drawUs()
+  setTimeout(scanLoop, 150)
+}
+async function statusLoop() {
+  try {
+    status = await (await fetch('api/status')).json()
+    estop = !!status.estop
+    $('estopBtn').textContent = estop ? '解除急停' : '急停 (空格)'
+    $('estopBtn').style.background = estop ? '#b45309' : ''
+    const a = status.applied || [], o = status.odom || {}
+    $('tApp').textContent = `vx ${fmt(a[0])} · vy ${fmt(a[1])} m/s · wz ${fmt(a[2])} rad/s` + (status.source && status.source !== 'demo' && status.moving ? `（来源：${status.source}）` : '')
+    $('tOdom').textContent = `vx ${fmt(o.vx)} · vy ${fmt(o.vy)} m/s · wz ${fmt(o.wz)} rad/s`
+    if (!status.sdk_ok) $('limit').textContent = '7011：SDK 未就绪 ' + (status.sdk_error || '')
+  } catch { /* 下次重试 */ }
+  setTimeout(statusLoop, 300)
+}
+buildPad(); buildCams(); sliders(); pollDemo(); cmdLoop(); camLoop(); scanLoop(); statusLoop()
+</script>
+</body>
+</html>

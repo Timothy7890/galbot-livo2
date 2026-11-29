@@ -3,9 +3,11 @@
 // （在上次停止的位置附近对上了就直接可用，否则要人核对；失败时在地图上点选大概位置）→ 选目标 → 前往。
 // 运行中的状态由 SSE 推送（每 0.2 s），启停状态轮询 /api/nav；页面每秒发心跳，页面关了正在走的机器人会停。
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { estop, getNav, getNavTraj, navAction, navGridUrl, navStreamUrl, releaseEstop } from './api.js'
+import { deleteNavWaypoint, estop, getNav, getNavFences, getNavTraj, getNavWaypoints, navAction, navGridUrl, navStreamUrl, releaseEstop, saveNavWaypoint } from './api.js'
 import NavMap from './components/NavMap.vue'
 import StartProgress from './components/StartProgress.vue'
+import LimitBadges from './components/LimitBadges.vue'
+import FencePanel from './components/FencePanel.vue'
 
 const load = (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : v === '1' } catch { return d } }
 const save = (k, v) => { try { localStorage.setItem(k, v ? '1' : '0') } catch { /* 无痕模式等 */ } }
@@ -14,6 +16,8 @@ const nav = ref({ status: 'connecting', maps: [] })
 const state = ref(null)         // navigator 推送
 const selected = ref('')
 const traj = ref([])
+const waypoints = ref([])
+const waypointName = ref('')
 const mode = ref('')            // '' | 'goal' | 'reloc'
 const vision = ref(load('navVision', true))
 const dryRun = ref(load('navDryRun', false))
@@ -87,6 +91,9 @@ function schedule() {
   timer = setTimeout(async () => { await refresh(); schedule() }, busy.value ? 500 : 2000)
 }
 
+watch(selected, loadFences)
+watch(selected, loadWaypoints)
+watch(running, on => { if (!on) { loadFences(); loadWaypoints() } })
 watch(selected, async s => {
   traj.value = []
   if (s) traj.value = await getNavTraj(s).catch(() => [])
@@ -96,7 +103,7 @@ watch(selected, async s => {
 watch(running, on => {
   es?.close(); es = null
   clearInterval(hbTimer)
-  if (!on) { state.value = null; mode.value = ''; speedSynced = false; return }
+  if (!on) { state.value = null; if (mode.value !== 'fence') mode.value = ''; speedSynced = false; return }
   const connect = () => {
     es = new EventSource(navStreamUrl)
     es.addEventListener('state', e => {
@@ -152,6 +159,46 @@ async function reloc(body) {
 const autoReloc = () => reloc({ mode: 'auto' })
 const cancel = () => act('cancel')
 const pending = computed(() => state.value?.pending || null)
+
+// 禁行线：导航运行中以 navigator 的为准（实时状态里），没运行时读所选地图的文件
+const idleFences = ref([])
+const fences = computed(() => (running.value && state.value ? state.value.fences || [] : idleFences.value))
+async function loadFences() {
+  idleFences.value = selected.value ? await getNavFences(selected.value).catch(() => []) : []
+}
+async function loadWaypoints() {
+  waypoints.value = selected.value ? await getNavWaypoints(selected.value).catch(() => []) : []
+}
+
+async function saveWaypoint() {
+  const target = pending.value?.target
+  const name = waypointName.value.trim()
+  if (!target || !name) return note('请先规划路线并填写导航点名称', false)
+  const r = await saveNavWaypoint({ session: selected.value, name, x: target[0], y: target[1], ...(target.length > 2 ? { yaw: target[2] } : {}) })
+  note(r.msg || (r.ok ? '已保存' : '保存失败'), !!r.ok)
+  if (r.ok) { waypointName.value = ''; await loadWaypoints() }
+}
+
+async function useWaypoint(wp) {
+  if (!confirmed.value || !running.value || nav.value.estop) return
+  mode.value = ''
+  await act('plan', { x: wp.x, y: wp.y, ...(wp.yaw == null ? {} : { yaw: wp.yaw }) })
+}
+
+async function removeWaypoint(wp) {
+  if (!confirm(`删除导航点“${wp.name}”？`)) return
+  const r = await deleteNavWaypoint({ session: selected.value, name: wp.name })
+  note(r.msg || (r.ok ? '已删除' : '删除失败'), !!r.ok)
+  if (r.ok) await loadWaypoints()
+}
+async function fenceAct(op, body) {
+  const r = await act(op, { ...body, session: selected.value })
+  if (!running.value) loadFences()
+  return r
+}
+const onFence = seg => fenceAct('fence', seg)
+const removeFence = id => fenceAct('fence/delete', { id })
+const clearFences = () => confirm('清空这张地图上的全部禁行线？') && fenceAct('fence/clear', {})
 const go = () => act('go')
 const setSpeed = () => act('speed', { v: speed.value })
 
@@ -183,6 +230,7 @@ function onKey(e) {
 
 const LOC_TEXT = { unlocalized: '未定位', relocalizing: '定位中…', localized: '已定位', lost: '定位丢失' }
 const STATE_TEXT = { idle: '待命', home: '前往目标', arrived: '已到达', error: '出错停车' }
+const MODE_TEXT = { turn: '原地转向', shift: '转向受限 · 平移行进', door_align: '门前对正', door: '穿门' }
 const fmtPose = p => (p ? `(${p[0].toFixed(2)}, ${p[1].toFixed(2)}) ${(p[2] * 180 / Math.PI).toFixed(0)}°` : '—')
 const curSpeed = computed(() => { const c = state.value?.cmd; return c ? Math.hypot(c[0], c[1]) : 0 })
 
@@ -292,9 +340,10 @@ onUnmounted(() => {
 
         <!-- 行驶 -->
         <div class="card">
-          <div class="title">行驶 <span class="tag" :class="state?.state">{{ STATE_TEXT[state?.state] || '—' }}</span></div>
+          <div class="title">行驶 <span class="tag" :class="state?.state">{{ STATE_TEXT[state?.state] || '—' }}</span>
+            <span v-if="MODE_TEXT[state?.mode]" class="tag mode">{{ MODE_TEXT[state.mode] }}</span></div>
           <div class="muted small">{{ state?.msg }}</div>
-          <div v-if="state?.limit_reason" class="warn small">避障：{{ state.limit_reason }}</div>
+          <LimitBadges :limit="state?.limit" :reason="state?.limit_reason || ''" />
           <div v-if="state?.teleop_msg" class="bad small">{{ state.teleop_msg }}</div>
           <div class="muted small num">当前速度 {{ curSpeed.toFixed(2) }} m/s</div>
           <div v-if="pending" class="check go-check">
@@ -320,11 +369,31 @@ onUnmounted(() => {
           </div>
           <div class="muted small">本页关闭或手机息屏约 5 秒后，正在走的机器人会自动停下。</div>
         </div>
+
+        <div class="card">
+          <div class="title">命名导航点 <span class="muted small">按当前地图保存</span></div>
+          <div v-if="pending" class="waypoint-save">
+            <input v-model="waypointName" maxlength="64" placeholder="例如：充电桩" @keyup.enter="saveWaypoint" />
+            <button :disabled="!waypointName.trim()" @click="saveWaypoint">保存当前目标</button>
+          </div>
+          <div v-if="!waypoints.length" class="muted small">还没有保存的导航点。先在地图上规划目标，再输入名称保存。</div>
+          <div v-for="wp in waypoints" :key="wp.name" class="waypoint-row">
+            <span><b>{{ wp.name }}</b> <span class="muted small num">({{ wp.x.toFixed(2) }}, {{ wp.y.toFixed(2) }})<template v-if="wp.yaw != null"> · {{ (wp.yaw * 180 / Math.PI).toFixed(0) }}°</template></span></span>
+            <span class="waypoint-actions"><button :disabled="!confirmed || !!nav.estop" @click="useWaypoint(wp)">规划</button><button @click="removeWaypoint(wp)">删除</button></span>
+          </div>
+        </div>
       </template>
+
+      <div v-if="selected" class="card">
+        <FencePanel :fences="fences" :drawing="mode === 'fence'" :disabled="busy"
+                    hint="在地图上画线当墙：导航不会越过，线另一侧的目标去不了。跟着这张地图保存；人工遥控不受限。"
+                    @toggle="mode = mode === 'fence' ? '' : 'fence'" @remove="removeFence" @clear="clearFences" />
+      </div>
     </section>
 
     <section class="map">
-      <NavMap :grid-url="gridUrl" :grid="grid" :state="state" :traj="traj" :mode="mode" @pick="onPick" />
+      <NavMap :grid-url="gridUrl" :grid="grid" :state="state" :traj="traj" :mode="mode" :fences="fences"
+              @pick="onPick" @fence="onFence" />
       <div v-if="pending && !mode" class="go-bar">
         <span>已规划路线，{{ pending.msg }}</span>
         <button class="go" :disabled="!!nav.estop" @click="go">确认出发</button>
@@ -372,6 +441,7 @@ header .banner { flex-basis: 100%; }
 .tag.go, .tag.localized, .tag.home, .tag.arrived { background: var(--go); color: #fff; }
 .tag.warn, .tag.relocalizing { background: var(--warn); color: #fff; }
 .tag.lost, .tag.error, .tag.unlocalized { background: var(--stop); color: #fff; }
+.tag.mode { background: #0891b2; color: #fff; }
 select { width: 100%; padding: 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
 .chk { display: flex; gap: 6px; align-items: baseline; cursor: pointer; font-size: 13px; user-select: none; }
 .opt { margin: -6px 0 0 22px; }
@@ -385,6 +455,10 @@ button.go { background: var(--go); color: #fff; border: 0; font-weight: 600; }
 button.stop { background: var(--stop); color: #fff; border: 0; font-weight: 600; }
 button.active { background: #2563eb; color: #fff; border-color: #2563eb; }
 .check { border: 2px solid var(--warn); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.waypoint-save { display: flex; gap: 6px; }
+.waypoint-save input { min-width: 0; flex: 1; padding: 7px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--text); }
+.waypoint-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 0; border-top: 1px solid var(--line); }
+.waypoint-actions { display: flex; gap: 5px; }
 .speed { display: flex; align-items: center; gap: 10px; font-size: 13px; }
 .speed input { flex: 1; }
 .small { font-size: 12px; }

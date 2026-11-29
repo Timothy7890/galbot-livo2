@@ -44,7 +44,7 @@ def stamp(ns):
 
 class Bridge:
     def __init__(self):
-        # ~main_camera：nav.sh 与读标定同时启动本节点，那时参数服务器上还没有 galbot/main_camera
+        # ~main_camera：record.sh / nav.sh 让本节点自己读标定，启动时参数服务器上还没有 galbot/main_camera
         self.main_cam = rospy.get_param("~main_camera", "") or rospy.get_param("galbot/main_camera", "left_front")
         self.all_cams = rospy.get_param("~publish_all_cameras", True)
         self.head_cams = rospy.get_param("~publish_head_cameras", True)
@@ -58,13 +58,15 @@ class Bridge:
 
         self.robot = open_robot({LIDAR, IMU, *sensors})
         # ~calib_out:=目录：顺手把标定（g1_calib.yaml / camera_g1.yaml）写到那里，成功后建 .calib_ok、失败建 .calib_fail。
-        # nav.sh 开视觉时用它，不必另起 gen_config.py 再初始化一遍 SDK（两个进程同时初始化反而互相拖慢）
+        # record.sh 与 nav.sh（开视觉时）用它，不必另起 gen_config.py 再初始化一遍 SDK（两个进程同时初始化反而互相拖慢）
         out = rospy.get_param("~calib_out", "")
         if out:
             try:
                 import gen_config
-                g = gen_config.generate(self.robot, self.main_cam, out, with_all=False)
-                rospy.loginfo("标定已写入 %s，主相机离地（底盘系 z）%.3f m", out, g["T_b_c"][2, 3])
+                # 环视与头部相机都开着（录制）时连 sensors_all.json 一起写；导航只开主相机，不写
+                g = gen_config.generate(self.robot, self.main_cam, out, with_all=self.all_cams and self.head_cams)
+                rospy.loginfo("标定已写入 %s，主相机离地（底盘系 z）%.3f m%s", out, g["T_b_c"][2, 3],
+                              "，关节角 %s" % g["sensors"]["joints"] if g["sensors"] else "")
                 open(os.path.join(out, ".calib_ok"), "w").close()
             except Exception as e:      # noqa: BLE001  SDK 抛出的异常类型不固定
                 rospy.logerr("生成标定失败：%s", e)

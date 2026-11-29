@@ -5,7 +5,7 @@
     GET  /api/status        SDK 状态、里程计、最近一次指令结果
     GET  /api/scan          避障用的障碍点、8 个超声波读数、限速明细（网页俯视图）
     GET  /api/camera/<名称>.jpg  环视与头部相机最新画面（默认 320x240 预览，?full=1 原图）
-    POST /api/cmd           {"vx", "vy", "wz", "safe", "source"} 速度指令，网页按住期间、自主探索（explorer.py）运行期间
+    POST /api/cmd           {"vx", "vy", "wz", "safe", "source", "narrow"} 速度指令，网页按住期间、自主探索（explorer.py）运行期间
                             每 0.1 s 发一次；返回上一周期实际下发的速度、避障原因和其他来源最近一次指令距今多久
                             （others，自主探索据此判断人工接管）。底盘只由本服务控制，急停对两者都有效
     POST /api/stop          急停（锁定，之后的速度指令一律忽略）
@@ -143,7 +143,7 @@ class Base:
             return False
 
     # ------------------------------------------------------------ 指令
-    def command(self, vx, vy, wz, safe, source="web"):
+    def command(self, vx, vy, wz, safe, source="web", narrow=False):
         clamp = lambda v, m: max(-m, min(m, float(v)))
         with self.lock:
             if self.estop:
@@ -153,7 +153,8 @@ class Base:
             if self.leg_target is not None:
                 return False, "躯干升降中，底盘暂停"
             now = time.time()
-            self.target = (clamp(vx, MAX_V), clamp(vy, MAX_V), clamp(wz, MAX_W), bool(safe), now, str(source)[:16])
+            self.target = (clamp(vx, MAX_V), clamp(vy, MAX_V), clamp(wz, MAX_W), bool(safe), now, str(source)[:16],
+                           bool(narrow))
             if any(self.target[:3]):
                 self.last_by_source[self.target[5]] = now
         return True, ""
@@ -322,14 +323,20 @@ class Base:
             readings[name] = u.get("distance") if u else None
         self.safety.update_ultrasonic(readings)
 
-    def _send(self, vx, vy, wz, safe):
+    def _send(self, vx, vy, wz, safe, narrow=False):
         if safe:
-            lim = self.safety.limit(vx, vy, wz)
+            lim = self.safety.limit(vx, vy, wz, narrow)
             reason = lim[3]
             # 避障要求停下的分量立即停，不走减速斜坡
             hard = [lim[i] == 0 and (vx, vy, wz)[i] != 0 for i in range(3)]
             vx, vy, wz = lim[:3]
         else:
+            # 避障关着也照样算一遍、只是不用它的结果：示范录制（7015）要看"人这样开的时候，避障本来会怎么限"
+            try:
+                self.safety.limit(vx, vy, wz)
+                self.safety.last["shadow"] = True
+            except Exception:       # noqa: BLE001  只是记录，出错不能影响下发
+                pass
             reason, hard = "避障已关闭", [False] * 3
         dt = 1 / RATE
         out = []
@@ -367,7 +374,8 @@ class Base:
                     # 指令过期或为 0 时目标速度为 0，按减速度平顺停下
                     cmd = target[:3] if age < HEARTBEAT else (0.0, 0.0, 0.0)
                     try:
-                        self.last_result = self._send(*cmd, target[3] if target else True)
+                        self.last_result = self._send(*cmd, target[3] if target else True,
+                                                      bool(target and age < HEARTBEAT and target[6]))
                         self.moving = any(self.applied)
                         if age >= HEARTBEAT and not self.moving:
                             self.last_result = f"超过 {HEARTBEAT} s 没收到指令，已停车"
@@ -452,7 +460,7 @@ class Handler(BaseHandler):
             b = self.body_json()
             try:
                 ok, msg = base.command(b.get("vx", 0), b.get("vy", 0), b.get("wz", 0), b.get("safe", True),
-                                       b.get("source", "web"))
+                                       b.get("source", "web"), b.get("narrow", False))
             except (TypeError, ValueError):
                 ok, msg = False, "参数错误"
             self.send(200 if ok else 409, {"ok": ok, "msg": msg, "estop": base.estop, "applied": base.applied,

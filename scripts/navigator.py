@@ -19,10 +19,13 @@ HTTP（127.0.0.1:7014，web/server.py 转发自 7010 /api/nav/...）：
     POST /plan {"x", "y"[, "yaw"]}   只规划、不动：路线放在状态的 pending 里（网页画出来给人看），等 /go
     POST /go                  人看过路线、确认后出发（按 pending 的目标从当前位置重新规划）；/cancel 也会清掉 pending
     POST /goto {"x", "y"[, "yaw"]}   规划并立即出发（命令行 / 仿真用；网页走 /plan + /go，不会一点就动）。
-                              目标离障碍太近时挪到 GOAL_SNAP_R 内最近的可通行处；给了 yaw 则到点后原地转到该朝向
+                              目标离障碍太近时挪到 GOAL_SNAP_R 内最近的可通行处；给了 yaw 则末端先对正朝向，再保持朝向平移补齐位置
     POST /cancel     /reloc {"mode": "auto"} 或 {"mode": "manual", "x", "y", "yaw"}（重定位进行中、排队中的重复请求一律拒绝）
     POST /confirm             人核对过自动重定位的结果（自动重定位后必须核对才能选目标；手动点选的不用；
                               启动时在上次停止的位置附近定位成功的，视为已核对）
+    POST /fence {"a": [x, y], "b": [x, y]} | /fence/delete {"id"} | /fence/clear
+                              禁行线（人工画的"墙"）：规划时当障碍，路线绕开、线另一侧的目标去不了。存在 <地图>/fences.json，
+                              跟着这张地图；没运行导航时网页经 7010 直接改这个文件
     POST /speed {"v"}         线速度上限（0.1–0.5 m/s）
     POST /heartbeat           网页每秒调一次；收到过心跳后中断超过 HEARTBEAT_TIMEOUT，正在导航则停车（页面关了、手机息屏）
 上次位姿：定位且已核对时每 3 s 把地图系位姿写进 <地图>/last_pose.json；下次启动先在它附近小范围搜（快、不会认到远处的相似位置），
@@ -53,6 +56,7 @@ from sensor_msgs.msg import Imu, PointCloud2
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import explore_grid as eg      # noqa: E402
 import explorer                # noqa: E402
+from final_pose import FinalPose, POSITION_TOL, YAW_TOL, TIMEOUT, SETTLE_TIME, wrap as final_wrap
 import nav_loc as nl           # noqa: E402
 
 explorer.DRY_RUN = os.environ.get("NAV_DRY_RUN") == "1"
@@ -67,7 +71,7 @@ LAST_POSE_R, LAST_POSE_YAW = 1.0, math.radians(25)   # 启动定位结果离上�
 LAST_POSE_PERIOD = 3.0      # 上次位姿的保存间隔 (s)
 GOAL_SNAP_R = 1.0           # 目标不可通行时，在这个半径内找最近的可通行格 (m)
 FINAL_YAW_TOL = math.radians(7)     # 到点后转向指定朝向的容差
-FINAL_TURN_TIMEOUT = 15.0   # 转不到指定朝向（被避障挡住等）这么久就算到达 (s)
+FINAL_APPROACH_R = 0.4     # 仅在末端附近且直线安全时保持朝向平移 (m)
 HEARTBEAT_TIMEOUT = 5.0     # 网页心跳中断这么久，正在导航则停车 (s)
 V_RANGE = (0.1, 0.5)        # 网页可调的线速度上限范围 (m/s)；7011 的上限是 0.5
 SCAN_EVERY_SHOW, SCAN_MAX, SCAN_UNIT = 5, 1200, 0.02    # 网页显示的实时障碍点：每 5 帧一次、最多这么多点、2 cm 为单位的 int16
@@ -90,6 +94,8 @@ class Navigator(explorer.Explorer):
         h, w = g["hits"].shape
         self.grid.hits[i0:i0 + h, j0:j0 + w] = g["hits"]
         self.grid.free[i0:i0 + h, j0:j0 + w] = g["free"]
+        if "off" in g:              # 障碍点的实际位置（量窄门用）；旧地图没有，按格心算
+            self.grid.load_off(g["off"], i0, j0)
         self.grid.bbox = [i0, i0 + h, j0, j0 + w]
         self.spun = True                # 不环视
         self.state, self.msg = "idle", "等待定位"
@@ -108,10 +114,13 @@ class Navigator(explorer.Explorer):
         self.target_yaw = None          # 到点后要转到的朝向（没指定为 None）
         self.pending = None             # 规划好、等人确认的路线 {target, path, length, msg}
         self.final_turn_t0 = None
+        self.final_pose = FinalPose()
         self.auto_retries = 0
         self.hb_t = None                # 最近一次网页心跳；None = 没有网页在发（命令行 / 仿真），不检查
         self.scan_b64 = ""              # 网页显示的实时障碍点（地图系，int16 小端，SCAN_UNIT 为单位）
         self.grid_v, self._grid_crc = 0, None       # 栅格图版本：变了网页才重新取图
+        self.fence_file = os.path.join(nav_dir, "fences.json")      # 禁行线跟着地图
+        self.load_fences()
         self.last_pose_file = os.path.join(nav_dir, "last_pose.json")
         self.last_pose = None           # 上次运行最后的地图系位姿 [x, y, yaw]
         try:
@@ -343,7 +352,9 @@ class Navigator(explorer.Explorer):
                 x, y, res, corners, note = plan
                 self.pending = {"target": [round(float(x), 3), round(float(y), 3)] + ([round(float(yaw), 3)] if yaw is not None else []),
                                 "path": corners, "length": round(res["length"], 1),
-                                "msg": f"路程约 {res['length']:.1f} m{note}", "t": round(time.time(), 1)}
+                                "doors": [[list(e), list(xo)] for e, xo in res["doors_w"]],
+                                "slim": bool(res["slim_w"]),
+                                "msg": f"路程约 {res['length']:.1f} m{note}" + ("；途中有窄门，会慢速直穿" if res["slim_w"] else ""), "t": round(time.time(), 1)}
                 msg = f"路线已规划，路程约 {res['length']:.1f} m{note}；看过路线后点「确认出发」"
         return ok, msg
 
@@ -365,10 +376,13 @@ class Navigator(explorer.Explorer):
             self.home = (float(x), float(y))
             self.target = [round(float(x), 3), round(float(y), 3)] + ([round(float(yaw), 3)] if yaw is not None else [])
             self.target_yaw, self.final_turn_t0 = (float(yaw) if yaw is not None else None), None
+            self.final_pose.reset()
             self.going_home, self.enabled, self.stop_at = True, True, None
             # 路线直接用上面规划的，不等规划线程下一轮（最多 1 s）
             self.goal, self.corners = corners[-1], corners
             self.path, self.corner_idx = explorer.densify(corners) if len(corners) > 1 else ([], [])
+            self.doors = res["doors_w"]
+            self.slim_doors = res["slim_w"]
             self.blacklist, self.visited = [], []
             self.feedback = {}
             self.t_enter = time.time()
@@ -391,11 +405,15 @@ class Navigator(explorer.Explorer):
         local = lambda xy: tuple(int(v) for v in grid.cell(xy) - (i0, j0))
         to_world = lambda ij: tuple(np.round(grid.center(np.asarray(ij) + (i0, j0)), 3).tolist())
         start = local(pose[:2])
-        res = eg.plan(st, start, home=local((x, y)))
+        with self.lock:
+            fences = self.fence_cells(local)
+        st = eg.apply_fences(st, fences, keep=start)        # 禁行线当墙
+        sub = grid.sub()
+        res = eg.plan(st, start, home=local((x, y)), sub=sub)
         note = ""
         if "path" not in res and res.get("reason") != "起点不在可通行区域":
             for alt in self.snap_goal(st, (x, y), local, to_world):
-                r2 = eg.plan(st, start, home=local(alt))
+                r2 = eg.plan(st, start, home=local(alt), sub=sub)
                 if "path" in r2:
                     note = f"（目标离障碍太近，已挪 {math.hypot(alt[0] - x, alt[1] - y):.2f} m 到最近的可通行处）"
                     res, (x, y) = r2, alt
@@ -403,24 +421,75 @@ class Navigator(explorer.Explorer):
         if "path" not in res:
             return False, f"去不了这里：{res.get('reason')}（附近 {GOAL_SNAP_R:.0f} m 内没有能到的白色可通行区域）", None
         corners = [to_world(c) for c in res["path"]]
+        res["doors_w"] = [(to_world(e), to_world(xo)) for e, xo in res.get("doors", [])]
+        res["slim_w"] = {d[1] for d, s in zip(res["doors_w"], res.get("doors_slim", [])) if s}
         return True, "", (x, y, res, corners, note)
 
+    def final_segment_clear(self, pose, target):
+        """Do not cut corners, unknown cells, obstacles or virtual fences."""
+        grid = self.grid
+        if grid is None:
+            return False
+        st, offset = grid.state()
+        if st is None:
+            return False
+        local = lambda xy: tuple(int(v) for v in grid.cell(xy) - offset)
+        # No keep-start hole for final translation across a virtual fence.
+        st = eg.apply_fences(st, self.fence_cells(local))
+        # Work on a padded local crop to keep control-loop latency bounded.
+        start, end = local(pose[:2]), local(target[:2])
+        pad = int(math.ceil(eg.INFLATE / eg.RES)) + 2
+        lo = [max(0, min(start[k], end[k]) - pad) for k in (0, 1)]
+        hi = [min(st.shape[k], max(start[k], end[k]) + pad + 1) for k in (0, 1)]
+        crop = st[lo[0]:hi[0], lo[1]:hi[1]]
+        if not crop.size:
+            return False
+        clear = distance_transform_edt(crop != eg.OCC) * eg.RES
+        free = (crop == eg.FREE) & (clear > eg.INFLATE)
+        return eg.line_clear(tuple(start[k] - lo[k] for k in (0, 1)),
+                             tuple(end[k] - lo[k] for k in (0, 1)), free)
+
     def follow(self, pose):
-        """到点后若指定了车头朝向，先原地转过去再算到达。"""
-        cmd = super().follow(pose)
-        if cmd is not None or self.target_yaw is None:
+        with self.lock:
+            if not self.enabled:
+                self.final_pose.reset()
+                return 0., 0., 0.
+            if self.target_yaw is None:
+                return super().follow(pose)
+            if self.goal is None or self.home is None:
+                self.final_pose.reset()
+                return 0., 0., 0.
+            # home is the accepted target, before raster cell rounding.
+            target = (*self.home, self.target_yaw)
+            dist = math.hypot(target[0] - pose[0], target[1] - pose[1])
+            if dist > FINAL_APPROACH_R or self.active_door(pose) is not None:
+                self.final_pose.reset()
+                cmd = super().follow(pose)
+                if cmd is None:
+                    self.fail("路径终点仍在过门区域或距精确目标过远，未到达目标")
+                    return 0., 0., 0.
+                return cmd
+            if not self.final_segment_clear(pose, target):
+                # Wait for the existing planner; never bypass obstacle/fence checks.
+                if self.final_pose.started is None:
+                    self.final_pose.started = time.monotonic()
+                if time.monotonic() - self.final_pose.started >= TIMEOUT:
+                    self.fail("末端平移路径受阻，未到达目标")
+                else:
+                    self.msg = "末端平移路径受阻，等待重新规划"
+                self.final_pose.settled = None
+                return 0., 0., 0.
+            phase, cmd = self.final_pose.step(pose, target, time.monotonic(), explorer.V_MAX, explorer.W_MAX)
+            self.narrow = False
+            self.mode = "final_" + phase
+            label = {"turn": "对正朝向", "shift": "保持朝向平移", "settling": "到位确认", "arrived": "到位", "timeout": "超时"}[phase]
+            self.msg = f"末端{label}：位置误差 {dist:.3f} m，朝向误差 {abs(math.degrees(final_wrap(target[2] - pose[2]))):.1f}°"
+            if phase == "timeout":
+                self.fail("末端调整超时，位置或朝向未满足，未到达目标")
+                return 0., 0., 0.
+            if phase == "arrived":
+                return None
             return cmd
-        err = explorer.wrap(self.target_yaw - pose[2])
-        if abs(err) <= FINAL_YAW_TOL:
-            return None
-        now = time.time()
-        if self.final_turn_t0 is None:
-            self.final_turn_t0 = now
-        if now - self.final_turn_t0 > FINAL_TURN_TIMEOUT:
-            rospy.logwarn("到点后 %.0f s 内没能转到指定朝向（还差 %.0f°），按到达处理", FINAL_TURN_TIMEOUT, math.degrees(err))
-            return None
-        self.msg = f"已到目标点，转向指定朝向（还差 {abs(math.degrees(err)):.0f}°）"
-        return 0.0, 0.0, math.copysign(min(explorer.W_MAX, max(explorer.MIN_TURN_W, 1.5 * abs(err))), err)
 
     def confirm(self):
         with self.lock:
@@ -451,6 +520,22 @@ class Navigator(explorer.Explorer):
                 self.auto_tried = True      # 人已经手动点选了，不再自动来一遍
             self.loc_req = dict(body, startup=False)
         return True, "开始重定位"
+
+    # 禁行线变了，之前规划好、等确认的路线可能正穿过它：作废，重新选目标
+    def add_fence(self, a, b):
+        r = super().add_fence(a, b)
+        self.pending = None
+        return r
+
+    def del_fence(self, fid):
+        r = super().del_fence(fid)
+        self.pending = None
+        return r
+
+    def clear_fences(self):
+        r = super().clear_fences()
+        self.pending = None
+        return r
 
     def set_speed(self, v):
         v = max(V_RANGE[0], min(V_RANGE[1], float(v)))
@@ -494,6 +579,18 @@ class Navigator(explorer.Explorer):
     def finish(self):
         """到达目标（Explorer.run 在 going_home 到达时调用）。"""
         with self.lock:
+            if self.target_yaw is not None:
+                p = self.pose
+                if (p is None or self.home is None or not self.enabled
+                        or self.final_pose.settled is None
+                        or time.monotonic() - self.final_pose.settled < SETTLE_TIME
+                        or self.loc.get("state") != "localized"
+                        or time.time() - self.pose_t > explorer.POSE_STALE
+                        or math.hypot(p[0] - self.home[0], p[1] - self.home[1]) > POSITION_TOL
+                        or abs(final_wrap(self.target_yaw - p[2])) > YAW_TOL):
+                    self.final_pose.settled = None
+                    return
+            self.final_pose.reset()
             self.enabled, self.going_home = False, False
             self.goal, self.path, self.corners = None, [], []
             self.target_yaw, self.final_turn_t0 = None, None
@@ -583,6 +680,12 @@ def serve(nv):
                     ok, msg = nv.plan_only(float(body["x"]), float(body["y"]), None if yaw is None else float(yaw))
                 elif self.path == "/go":
                     ok, msg = nv.go()
+                elif self.path == "/fence":
+                    ok, msg = nv.add_fence(body["a"], body["b"])
+                elif self.path == "/fence/delete":
+                    ok, msg = nv.del_fence(body["id"])
+                elif self.path == "/fence/clear":
+                    ok, msg = nv.clear_fences()
                 elif self.path == "/speed":
                     ok, msg = nv.set_speed(body["v"])
                 elif self.path == "/heartbeat":
@@ -595,7 +698,7 @@ def serve(nv):
                     ok, msg = nv.request_reloc(body)
                 else:
                     return self.send_error(404)
-            except (KeyError, TypeError, ValueError) as e:
+            except (KeyError, TypeError, ValueError, IndexError) as e:
                 ok, msg = False, f"参数错误：{e}"
             self.reply({"ok": ok, "msg": msg}, code=200 if ok else 409)
 
