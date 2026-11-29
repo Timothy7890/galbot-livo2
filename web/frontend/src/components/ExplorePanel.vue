@@ -23,8 +23,9 @@ const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2
       <span v-if="!explore" class="muted">连接中…</span>
     </div>
     <template v-if="explore">
-      <div class="msg">{{ explore.msg }}</div>
-      <div v-if="explore.teleop_msg" class="err">{{ explore.teleop_msg }}</div>
+      <!-- 说明与避障提示各占固定高度，内容变化时下面的相机画面不上下跳 -->
+      <div class="msg" :title="explore.msg">{{ explore.msg }}</div>
+      <div v-if="explore.teleop_msg" class="err fixed" :title="explore.teleop_msg">{{ explore.teleop_msg }}</div>
       <LimitBadges v-else class="lim" :limit="explore.limit" :reason="explore.limit_reason || ''" />
       <button v-if="explore.stop_in != null" class="cancel" @click="$emit('cancel-stop')">
         取消自动停止（{{ mmss(explore.stop_in) }} 后停止录制）
@@ -55,14 +56,18 @@ const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2
 .tag.dry { background: #7c3aed; }
 .tag.mode { background: #0891b2; }
 .lim { margin-top: 4px; }
-.msg { font-size: 13px; }
+.msg {
+  font-size: 13px; line-height: 1.5; height: 3em; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.err.fixed { height: 43px; overflow: hidden; line-height: 1.5; }
 .err { color: var(--stop); font-size: 12px; margin-top: 4px; }
 .warn { color: var(--warn); font-size: 12px; margin-top: 4px; }
 .cancel {
   width: 100%; margin-top: 10px; border: 0; border-radius: 10px; padding: 12px; font-size: 15px; font-weight: 600;
   color: #fff; background: var(--warn); cursor: pointer;
 }
-.meta { font-size: 12px; margin-top: 6px; }
+.meta { font-size: 12px; margin-top: 6px; line-height: 1.5; min-height: 6em; }
 .err-inline { color: var(--stop); }
 .extra { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 </style>

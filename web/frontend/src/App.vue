@@ -167,6 +167,8 @@ onUnmounted(() => {
       </div>
     </header>
 
+    <!-- 左栏单独滚动：卡片内容（避障提示等）变高变矮不影响右侧地图的大小 -->
+    <aside class="side">
     <section class="estop-box">
       <button v-if="!status.estop" class="estop" @click="onEstop">急停</button>
       <button v-else class="release" @click="onReleaseEstop">急停中 · 点击解除</button>
@@ -197,6 +199,7 @@ onUnmounted(() => {
     </ExplorePanel>
     <CameraView class="cam" :active="recording" :main-camera="status.main_camera" />
     <SessionList class="list" :sessions="status.sessions || []" :data-root="status.data_root" />
+    </aside>
     <section class="map">
       <LiveMap :recording="recording" :explore="recording ? explore : null" :fence-mode="fenceMode"
                @fence="seg => fenceAct('fence', seg)" />
@@ -208,11 +211,17 @@ onUnmounted(() => {
 .layout {
   display: grid;
   grid-template-columns: 340px 1fr;
-  grid-template-rows: auto auto auto auto auto 1fr;
-  grid-template-areas: "head head" "estop map" "panel map" "exp map" "cam map" "list map";
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas: "head head" "side map";
   gap: 16px;
   padding: 16px;
   height: 100vh;
+  overflow: hidden;
+}
+.side {
+  grid-area: side; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  display: flex; flex-direction: column; gap: 16px;
+  scrollbar-gutter: stable;   /* 出现滚动条时左栏宽度不变 */
 }
 header { grid-area: head; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 h1 { font-size: 20px; margin: 0; }
@@ -221,7 +230,8 @@ h1 { font-size: 20px; margin: 0; }
 .panel { grid-area: panel; }
 .cam { grid-area: cam; }
 .exp { grid-area: exp; }
-.list { grid-area: list; min-height: 0; overflow: auto; align-self: start; max-height: 100%; }
+.list { grid-area: list; flex-shrink: 0; }
+.panel, .exp, .cam, .estop-box { flex-shrink: 0; }
 .map { grid-area: map; min-height: 0; }
 .estop-box { grid-area: estop; display: flex; flex-direction: column; gap: 6px; }
 .estop, .release {
@@ -239,7 +249,8 @@ h1 { font-size: 20px; margin: 0; }
     grid-template-rows: auto auto auto auto 70vh auto auto;
     grid-template-areas: "head" "estop" "panel" "exp" "map" "cam" "list";
     height: auto;
+    overflow: visible;
   }
-  .list { overflow: visible; max-height: none; }
+  .side { display: contents; }
 }
 </style>

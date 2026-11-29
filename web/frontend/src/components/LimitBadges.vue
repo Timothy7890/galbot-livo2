@@ -29,26 +29,30 @@ const rows = computed(() => {
 </script>
 
 <template>
-  <div v-if="rows && rows.length" class="lim">
-    <div v-for="r in rows" :key="r.what" class="row">
-      <span class="what">{{ r.what }}</span>
-      <span class="act" :class="{ stop: r.stop }">{{ r.act }}</span>
-      <span class="src" :class="r.kind">{{ r.src }}</span>
-      <span class="detail">{{ r.detail }}</span>
-    </div>
+  <!-- 固定两行高：有没有避障提示、提示几行、文字多长，卡片高度都不变（页面不跳） -->
+  <div class="lim">
+    <template v-if="rows">
+      <div v-for="r in rows" :key="r.what" class="row" :title="`${r.what} ${r.act} · ${r.src} · ${r.detail}`">
+        <span class="what">{{ r.what }}</span>
+        <span class="act" :class="{ stop: r.stop }">{{ r.act }}</span>
+        <span class="src" :class="r.kind">{{ r.src }}</span>
+        <span class="detail">{{ r.detail }}</span>
+      </div>
+    </template>
+    <div v-else-if="reason" class="row plain" :title="`避障：${reason}`">避障：{{ reason }}</div>
   </div>
-  <div v-else-if="!rows && reason" class="plain">避障：{{ reason }}</div>
 </template>
 
 <style scoped>
-.lim { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
-.row { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.lim { display: flex; flex-direction: column; gap: 3px; font-size: 12px; height: 43px; overflow: hidden; }
+.row { display: flex; align-items: center; gap: 6px; height: 20px; flex-shrink: 0; white-space: nowrap; min-width: 0; }
+.what, .act, .src { flex-shrink: 0; }
 .what { color: var(--muted); }
 .act { font-weight: 600; color: var(--warn); }
 .act.stop { color: var(--stop); }
-.src { padding: 0 7px; border-radius: 9px; color: #fff; font-weight: 600; background: #2563eb; }
+.src { padding: 0 7px; border-radius: 9px; color: #fff; font-weight: 600; background: #2563eb; line-height: 18px; }
 .src.us { background: #9333ea; }
 .src.stale { background: var(--stop); }
-.detail { color: var(--muted); }
-.plain { color: var(--warn); font-size: 12px; }
+.detail { color: var(--muted); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.plain { color: var(--warn); overflow: hidden; text-overflow: ellipsis; display: block; line-height: 20px; }
 </style>
